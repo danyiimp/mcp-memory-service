@@ -92,6 +92,7 @@ from .utils.agent_context import (
 from .utils.tool_rate_limit import ToolRateLimiter, resolve_caller_identity
 from .config import (
     BACKUPS_PATH,
+    safe_get_bool_env,
     SERVER_NAME,
     STORAGE_BACKEND,
     EMBEDDING_MODEL_NAME,
@@ -263,7 +264,12 @@ class MemoryServer:
         (`async_main`) calls `MemoryServer()` with no args and gets the
         existing lazy-init behavior.
         """
-        self.server = Server(SERVER_NAME)
+        self.skills = None
+        if safe_get_bool_env("MCP_MEMORY_ENABLE_SKILLS", False):
+            from .server.skills import SkillServer
+
+            self.skills = SkillServer(SERVER_NAME)
+        self.server = self.skills or Server(SERVER_NAME)
         self.system_info = get_system_info()
 
         # Whether this instance is reachable by a caller who does not already
@@ -1020,6 +1026,9 @@ class MemoryServer:
                 ),
             ]
             
+            if self.skills:
+                resources.append(self.skills.resource)
+
             # Add tag-specific resources for existing tags. Tags span every
             # store, so, as in handle_read_resource, a store-restricted caller
             # (a read:<store> token without global `read`) gets none of them:
@@ -2214,7 +2223,7 @@ class MemoryServer:
                     continue
                 # Map candidates to memory_commit_session fields
                 decisions = [
-                    {"decision": c.content[:500], "reason": "harvested"}
+                    {"what": c.content[:500], "why": "harvested"}
                     for c in r.candidates if c.memory_type == "decision"
                 ]
                 errors = [
@@ -2239,7 +2248,9 @@ class MemoryServer:
                     "belief_updates": belief_updates,
                 }
                 try:
-                    commit_result = await self.handle_commit_session_legacy(commit_args)
+                    commit_result = await self.handle_commit_session_legacy(
+                        commit_args, origin=HARVEST
+                    )
                     auto_commit_results.append({
                         "session_id": r.session_id,
                         "committed": True,
@@ -2478,8 +2489,53 @@ class MemoryServer:
 
     # ─── Session Legacy & Bootstrap Profile Handlers ──────────────
 
-    async def handle_commit_session_legacy(self, arguments: dict) -> List[types.TextContent]:
-        """Record end-of-session learnings as structured observations."""
+    async def _store_belief_updates(
+        self, belief_updates: list, session_id: str, agent_id: str, origin: str
+    ) -> int:
+        """Store a session commit's belief updates; returns how many were stored."""
+        stored = 0
+        for update in belief_updates:
+            belief = update.get("belief")
+            if not belief:
+                continue
+            metadata = {
+                "observation_type": "belief_update",
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "source": "observation",
+            }
+            confidence = update.get("new_confidence")
+            # Clients send this untyped. min_confidence searches compare it with
+            # a float, so anything but a number from 0 to 1 is left out.
+            if type(confidence) in (int, float) and 0 <= confidence <= 1:
+                metadata["confidence"] = confidence
+            result = await self.memory_service.store_memory(
+                content=f"Belief update: {belief}",
+                tags="belief-update",
+                memory_type="observation",
+                metadata=metadata,
+                agent_id=agent_id,
+                origin=origin,
+            )
+            # A duplicate or a storage error is returned, not raised. A duplicate
+            # is normal after a harvest, which has already stored the same sentence.
+            if result.get("success"):
+                stored += 1
+            else:
+                logger.info(
+                    "Belief update not stored: %s",
+                    _sanitize_log_value(result.get("error")),
+                )
+        return stored
+
+    async def handle_commit_session_legacy(
+        self, arguments: dict, *, origin: str = DIRECT
+    ) -> List[types.TextContent]:
+        """Record end-of-session learnings as structured observations.
+
+        ``origin`` is for the harvest bridge, whose text comes from a transcript.
+        It is not read from ``arguments``, which a client controls.
+        """
         await self._ensure_storage_initialized()
 
         session_id = arguments.get("session_id")
@@ -2508,7 +2564,7 @@ class MemoryServer:
                     "outcome": outcome,
                 },
                 agent_id=agent_id,
-                origin=DIRECT,
+                origin=origin,
             )
             observations_created += 1
 
@@ -2536,7 +2592,7 @@ class MemoryServer:
                         "source": "observation",
                     },
                     agent_id=agent_id,
-                    origin=DIRECT,
+                    origin=origin,
                 )
                 observations_created += 1
 
@@ -2554,9 +2610,13 @@ class MemoryServer:
                         "source": "observation",
                     },
                     agent_id=agent_id,
-                    origin=DIRECT,
+                    origin=origin,
                 )
                 observations_created += 1
+
+            observations_created += await self._store_belief_updates(
+                arguments.get("belief_updates", []), session_id, agent_id, origin
+            )
 
             # Increment session counter for fresh-start sentinel
             await self._increment_session_counter(agent_id)

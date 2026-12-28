@@ -89,7 +89,7 @@ fi
 echo -e "${GREEN}✅${NC} Found $(echo "$STAGED_FILES" | wc -l) staged files"
 
 # Check 2: Run full quality gate
-echo -e "\n${YELLOW}[2/9]${NC} Running quality_gate.sh (complexity, security, PEP 8)..."
+echo -e "\n${YELLOW}[2/9]${NC} Running quality_gate.sh (complexity, security, test coverage, breaking changes)..."
 set +e
 bash scripts/pr/quality_gate.sh --staged --with-pyscn
 QUALITY_GATE_EXIT=$?
@@ -97,13 +97,11 @@ set -e
 if [ $QUALITY_GATE_EXIT -eq 0 ]; then
     check_status "Quality gate (complexity, security, test coverage, breaking changes)" 0
 elif [ $QUALITY_GATE_EXIT -eq 3 ]; then
-    # Gemini CLI missing — the gate ran nothing. Reporting this as a pass made
-    # the whole check meaningless on machines without the CLI.
-    check_status "Quality gate (complexity, security, test coverage, breaking changes)" 3
-    echo -e "${YELLOW}   Complexity and security were not evaluated locally. CI scans Python with CodeQL, but does not check complexity${NC}"
+    check_status "Model-dependent checks" 3
+    echo -e "${YELLOW}   Radon passed. Security and breaking-change checks were skipped or incomplete.${NC}"
 else
     check_status "Quality gate (complexity, security, test coverage, breaking changes)" 1
-    echo -e "${RED}   See the FINDINGS list above - it names the check that failed${NC}"
+    echo -e "${RED}   See the quality gate output above for details${NC}"
 fi
 
 # True when every given file matches the push paths-ignore list in
@@ -446,6 +444,19 @@ else
     if [ "$CL_EXIT" -ne 0 ]; then
         echo "$CL_OUTPUT" | sed 's/^/     /'
     fi
+fi
+
+# Check 6.12: settings documented in Markdown. Unknown variable names and defaults
+# that differ from src/ both fail. Whole-tree and offline like check 6.9, because a
+# changed default breaks documents the pull request does not touch.
+echo -e "\n${YELLOW}[6.12/9]${NC} Checking documented settings against the code..."
+set +e
+SETTINGS_OUTPUT=$("$PYTHON_BIN" scripts/ci/check_doc_settings.py 2>&1)
+SETTINGS_EXIT=$?
+set -e
+check_status "Documented settings match the code" "$SETTINGS_EXIT"
+if [ "$SETTINGS_EXIT" -ne 0 ]; then
+    { echo "$SETTINGS_OUTPUT" | grep '^WRONG' || echo "$SETTINGS_OUTPUT" | tail -15; } | sed 's/^/     /'
 fi
 
 # Check 7: Docstring coverage
