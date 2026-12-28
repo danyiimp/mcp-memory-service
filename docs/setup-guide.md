@@ -81,7 +81,7 @@ memory server --help
 ### 4. Next Steps
 
 - [Store your first memory](https://github.com/doobidoo/mcp-memory-service/wiki)
-- [See what else it works with](README.md#works-with-your-favorite-ai-tools)
+- [See what else it works with](../README.md#-works-with-your-favorite-ai-tools)
 - Want OpenCode integration? → [Path 1A](#path-1a-opencode-plugin)
 - Want the dashboard? → [Path 2](#path-2-mcp--http-dashboard)
 
@@ -211,13 +211,6 @@ configuration, `#skip` / `#remember`, and verification steps.
 
 ### 1. Start the HTTP server
 
-> **Note:** The HTTP dashboard requires the repository source code. If you installed via PyPI only, clone it first:
-> ```bash
-> git clone https://github.com/doobidoo/mcp-memory-service.git
-> cd mcp-memory-service
-> pip install -e .
-> ```
-
 ```bash
 memory launch
 ```
@@ -247,10 +240,8 @@ curl http://localhost:8000/api/health
 Expected response:
 
 ```json
-{"status": "healthy", "storage_backend": "sqlite_vec"}
+{"status": "healthy"}
 ```
-
-> The response may include additional fields such as `version`, `uptime`, and backend details.
 
 ### 5. Next Steps
 
@@ -280,7 +271,7 @@ Note down: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_D1_DATAB
 ```bash
 MCP_MEMORY_STORAGE_BACKEND=hybrid
 MCP_HYBRID_SYNC_OWNER=http
-MCP_MEMORY_SQLITE_PRAGMAS=journal_mode=WAL,busy_timeout=15000,cache_size=20000
+MCP_MEMORY_SQLITE_PRAGMAS=busy_timeout=15000,cache_size=20000
 
 CLOUDFLARE_API_TOKEN=your-token
 CLOUDFLARE_ACCOUNT_ID=your-account-id
@@ -363,7 +354,7 @@ python scripts/validation/validate_configuration_complete.py
 | Memory tools don't appear in Claude | Restart the client after config change |
 | `command not found: memory` | Run `pip install "mcp-memory-service[sqlite]"` again, check your PATH |
 | Dashboard not loading | Check `memory info` (server should be running, default port 8000) |
-| "database is locked" errors | Add `journal_mode=WAL` to `MCP_MEMORY_SQLITE_PRAGMAS` in `.env` |
+| "database is locked" errors | Set `MCP_MEMORY_SQLITE_PRAGMAS=busy_timeout=15000,cache_size=20000` in `.env`, then run `memory restart` for the HTTP server and restart every MCP client (WAL is already the default) |
 | Cloudflare 401 on startup | Set `MCP_HYBRID_SYNC_OWNER=http` — MCP server then skips Cloudflare entirely |
 | Slow first start (30–60s) | Normal — ONNX model loads on first run, cached afterwards |
 
