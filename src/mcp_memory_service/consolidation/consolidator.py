@@ -22,6 +22,7 @@ from pathlib import Path
 import asyncio
 import logging
 import time
+import traceback
 
 from .base import ConsolidationConfig, ConsolidationReport, ConsolidationError
 from .decay import ExponentialDecayCalculator, RelevanceScore
@@ -97,9 +98,14 @@ class StorageProtocol(Protocol):
         offset: int = 0,
         memory_type: Optional[str] = None,
         tags: Optional[List[str]] = None,
+        store: Optional[str] = "default",
     ) -> List[Memory]: pass
     async def get_memories_by_time_range(
-        self, start_time: float, end_time: float, include_embeddings: bool = False
+        self,
+        start_time: float,
+        end_time: float,
+        include_embeddings: bool = False,
+        store: Optional[str] = None,
     ) -> List[Memory]:
         pass
 
@@ -218,17 +224,21 @@ class SyncPauseContext:
     async def __aenter__(self):
         if self.is_hybrid:
             self.logger.info("Pausing hybrid backend sync during consolidation")
-            await self.storage.pause_sync()
-            self.sync_paused = True
+            result = await self.storage.pause_sync(owner=self)
+            self.sync_paused = result["success"]
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self.sync_paused:
             try:
                 self.logger.info("Resuming hybrid backend sync after consolidation")
-                await self.storage.resume_sync()
+                await self.storage.resume_sync(owner=self)
             except Exception as e:
-                self.logger.error("Failed to resume sync: %s", _sanitize_log_value(e), exc_info=True)
+                self.logger.error(
+                    "Failed to resume sync: %s\n%s",
+                    _sanitize_log_value(e),
+                    _sanitize_log_value(traceback.format_exc()),
+                )
 
 
 def check_horizon_requirements(
@@ -838,9 +848,11 @@ class DreamInspiredConsolidator:
     async def _get_memories_in_range(
         self, start_time: float, end_time: float
     ) -> List[Memory]:
-        """Memories created in the range, with embeddings, without run logs (#2097)."""
+        """Select source memories in the same partition as the derived memories."""
+        # The writer creates summaries and associations in the default store.
+        # Memory objects from a global scan do not retain partition information.
         memories = await self.storage.get_memories_by_time_range(
-            start_time, end_time, include_embeddings=True,
+            start_time, end_time, include_embeddings=True, store="default",
         )
         return [m for m in memories if m.memory_type != RUN_LOG_TYPE]
 
@@ -1164,7 +1176,9 @@ class DreamInspiredConsolidator:
         """Get existing memory associations to avoid duplicates."""
         try:
             # Look for existing association memories by tag instead of scanning all
-            all_memories = await self.storage.search_by_tag(["association"])
+            all_memories = await self.storage.get_all_memories(
+                tags=["association"], store="default"
+            )
             associations = set()
 
             for memory in all_memories:
@@ -1286,7 +1300,7 @@ class DreamInspiredConsolidator:
         protected = set()
         for start in range(0, len(hashes), 500):
             edges = await self.storage.partial_references(
-                set(hashes[start:start + 500]), store=None
+                set(hashes[start:start + 500]), store="default"
             )
             protected.update(
                 frozenset((edge["source_hash"], edge["target_hash"])) for edge in edges
@@ -1470,13 +1484,18 @@ class DreamInspiredConsolidator:
             if result.action_taken == "deleted":
                 await self.storage.delete_memory(result.memory_hash)
             elif result.action_taken == "compressed" and result.compressed_version:
-                # Replace original with compressed version
-                await self.storage.delete_memory(result.memory_hash)
-                success, _ = await self.storage.store(result.compressed_version)
-                if not success:
-                    mem_hash = result.memory_hash
+                # Store first: the original may only go once its replacement is
+                # there. The two are similar, so skip the semantic check.
+                success, message = await self.storage.store(
+                    result.compressed_version, skip_semantic_dedup=True
+                )
+                if success:
+                    await self.storage.delete_memory(result.memory_hash)
+                else:
                     logger.warning(
-                        "Failed to store compressed version for %s", mem_hash
+                        "Keeping %s, its compressed version was not stored: %s",
+                        _sanitize_log_value(result.memory_hash),
+                        _sanitize_log_value(message),
                     )
             # 'archived' memories are handled by the forgetting engine
 

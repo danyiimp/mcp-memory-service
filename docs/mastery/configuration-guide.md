@@ -32,7 +32,7 @@ to save raw turns. To get cache statistics, call `memory_health` with
 | `memory_store` | Omit `action` to store `content`, or use `session` with `turns`. |
 | `memory_session` | `bootstrap` with `agent_ids`, `commit` with `session_id`, `agent_id`, `task_summary` and `outcome`, or local `harvest`. |
 | `memory_graph` | Native graph actions, `explore` with a query, and ontology actions prefixed with `ontology_`, such as `ontology_get`. |
-| `memory_quality` | Native quality actions, `conflicts` and `resolve` with `winner_hash` and `loser_hash`. |
+| `memory_quality` | Native quality actions such as `dismiss` with `hash_a` and `hash_b` for a conflict that is not a contradiction, `conflicts`, and `resolve` with `winner_hash` and `loser_hash`. |
 | `memory_maintain` | Consolidation actions (`run`, `status`, `recommend`, `scheduler`, `pause`, `resume`, `merge`), `distill` or `cleanup`. Cleanup removes duplicates without a preview. |
 | `memory_health` | Omit `action` to check health, or use `stats`. |
 
@@ -209,6 +209,7 @@ degrading into a silent fallback.
 - `MCP_CORS_ORIGINS`: Comma-separated origins (default `http://localhost:8000,http://127.0.0.1:8000`).
 - `MCP_SSE_HEARTBEAT`: SSE heartbeat interval seconds (default 30).
 - `MCP_API_KEY`: Optional API key for HTTP.
+- `MCP_API_KEYS`: Optional scoped keys, `name:key:scope1,scope2;name2:key2:scope`. See [One key, full access](../guides/self-hosted-sync-hub.md#one-key-full-access).
 
 > **Binding to `0.0.0.0` exposes the API to your network.** The default is localhost
 > only. Do this in trusted environments only, with authentication and firewall rules in
@@ -229,7 +230,7 @@ issuer URL, including the prefix.
 
 TLS:
 
-- `MCP_HTTPS_ENABLED`: `true|false` (default `false`). Applied by `memory launch` and `scripts/server/run_http_server.py`; `memory server --http` ignores it and serves plain HTTP.
+- `MCP_HTTPS_ENABLED`: `true|false` (default `false`). Applied by `memory launch`, `memory server --http` and `scripts/server/run_http_server.py`. Without certificate paths they generate a self-signed certificate.
 - `MCP_SSL_CERT_FILE`, `MCP_SSL_KEY_FILE`: Certificate and key paths.
 
 | Variable | Default | Purpose |
@@ -246,10 +247,10 @@ TLS:
 ## Quality Scoring
 
 - `MCP_QUALITY_SYSTEM_ENABLED`: `true|false` (default `true`).
-- `MCP_QUALITY_AI_PROVIDER`: `local` (ONNX, default), `openai-compatible`, `groq` (source checkout only), `gemini` (not implemented, scores come from implicit signals), `auto`, `none`.
+- `MCP_QUALITY_AI_PROVIDER`: `local` (ONNX, default), `openai-compatible`, `groq` (source checkout only), `auto`, `none`. The former value `gemini` was never implemented and is treated as `none`.
 - `MCP_QUALITY_LOCAL_MODEL` (default `ms-marco-MiniLM-L-6-v2`), `MCP_QUALITY_LOCAL_DEVICE` (`auto|cpu|cuda|mps|directml`, default `auto`).
 - `openai-compatible` requires `MCP_QUALITY_AI_BASE_URL` and `MCP_QUALITY_AI_MODEL`; `MCP_QUALITY_AI_API_KEY` is optional. On macOS 27 this can point at Apple's built-in `fm serve`, see [Apple Foundation Models](../guides/apple-foundation-models.md).
-- `groq` reads `GROQ_API_KEY`; `gemini` requires `GEMINI_API_KEY` but makes no API call.
+- `groq` reads `GROQ_API_KEY`.
 - `MCP_QUALITY_BOOST_ENABLED` (default `false`) turns on background AI scoring of memories. It does not rerank searches; a search request asks for that with `quality_boost`.
 - `MCP_QUALITY_IMPLICIT_BLEND_ENABLED` and `MCP_QUALITY_IMPLICIT_WEIGHT` blend implicit signals into the stored score. Unset, they follow `MCP_QUALITY_BOOST_ENABLED` and `MCP_QUALITY_BOOST_WEIGHT` (default `0.3`).
 - Days without access after which consolidation may archive a memory, by quality tier (low relevance, temporary tags and duplicates can flag it earlier): `MCP_QUALITY_RETENTION_HIGH` (default `365`), `MCP_QUALITY_RETENTION_MEDIUM` (default `180`), `MCP_QUALITY_RETENTION_LOW_MIN` (default `30`), `MCP_QUALITY_RETENTION_LOW_MAX` (default `90`).
@@ -269,7 +270,7 @@ Maintenance (`memory_quality` with `action="maintain"`):
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `MCP_MAINTAIN_STALE_DAYS` | `30` | Days since last access (or creation, if never accessed) after which a memory counts as stale, 1-3650. Not applied on the `cloudflare` backend. |
-| `MCP_MAINTAIN_AUTO_RESOLVE` | `false` | With `dry_run=false`, resolves conflicts at or above the similarity threshold without review, in favor of the newer memory, when both have the same type. |
+| `MCP_MAINTAIN_AUTO_RESOLVE` | `false` | With `dry_run=false`, resolves conflicts at or above the similarity threshold without review, in favor of the newer memory, when both have the same type. To keep both memories of a pair, dismiss it first (`memory_quality` with `action="dismiss"`). |
 | `MCP_MAINTAIN_AUTO_RESOLVE_THRESHOLD` | `0.95` | Similarity at or above which a conflict is eligible for automatic resolution. |
 | `MCP_MAINTAIN_AUTO_RESOLVE_AGE_DAYS` | `7` | Minimum age difference in days between the two memories for automatic resolution, 0-365. |
 | `MCP_MAINTAIN_SCAN_LIMIT` | `2000` | Maximum memories scanned for entity extraction and insight cards; `0` means all. |
@@ -341,8 +342,8 @@ repeats the comparison and refuses to score a stage that degraded to fail-open.
     - Inferred graph edges store `relationship_confidence` (rounded to three decimals) and `needs_review` in their metadata. Confidence ≤ 0.60 downgrades a typed label to `related`; 0.60 < confidence < 0.85 retains it with `needs_review: true`; confidence ≥ 0.85 retains it with `needs_review: false`. Band decisions use the unrounded score. Similarity, domain-overlap, and ontology guards still apply. These cutoffs are review policy, not calibrated probabilities, and do not imply that a human or model has reviewed an edge.
     - `MCP_CONSOLIDATION_AUTO_SUPERSEDE` (default `false`): keeps inferred edges without hiding either memory. Explicitly setting `true` permits only top-band `contradicts` edges to mark the older memory superseded. The current keyword-only contradiction scorer returns at most 0.75, so those edges always require review and cannot trigger supersession, even with this setting enabled. A dedicated, validated local judgment model is separate follow-up work (#1460). This setting only prevents future supersession: memories that are already superseded stay hidden until their `superseded_by` is cleared, which is a separate step.
   - Clustering: `MCP_CLUSTERING_ENABLED` (default `true`), `MCP_CLUSTERING_MIN_SIZE` (default `5`), `MCP_CLUSTERING_ALGORITHM` (default `auto`).
-  - Compression: `MCP_COMPRESSION_ENABLED` (default `true`), `MCP_COMPRESSION_MAX_LENGTH` (default `500`), `MCP_COMPRESSION_PRESERVE_ORIGINALS` (default `true`; read but not used, originals are always kept).
-  - Forgetting: `MCP_FORGETTING_ENABLED` (default `true`), `MCP_FORGETTING_RELEVANCE_THRESHOLD` (default `0.1`), `MCP_FORGETTING_ACCESS_THRESHOLD` (default `90`; read but not used, the `MCP_QUALITY_RETENTION_*` settings apply).
+  - Compression: `MCP_COMPRESSION_ENABLED` (default `true`), `MCP_COMPRESSION_MAX_LENGTH` (default `500`). Originals are always kept.
+  - Forgetting: `MCP_FORGETTING_ENABLED` (default `true`), `MCP_FORGETTING_RELEVANCE_THRESHOLD` (default `0.1`). How long a memory must go unused is set by `MCP_QUALITY_RETENTION_*`.
 - Scheduling (APScheduler-ready):
   - `MCP_SCHEDULE_DAILY`, `MCP_SCHEDULE_WEEKLY`, `MCP_SCHEDULE_MONTHLY`, `MCP_SCHEDULE_QUARTERLY`, `MCP_SCHEDULE_YEARLY` (all default `disabled`; set a time to enable).
 
@@ -352,14 +353,11 @@ repeats the comparison and refuses to score a stage that degraded to fail-open.
 | `MCP_CONSOLIDATION_BATCH_SIZE` | `500` | Caps the memories of a daily to yearly run (only with `MCP_CONSOLIDATION_INCREMENTAL`) and, separately, the forgetting candidates. The `incremental` horizon is not capped. |
 | `MCP_CONSOLIDATION_INCREMENTAL` | `true` | Daily to yearly runs process the oldest memories of their window first, up to the batch size; `false` processes the whole window. The `incremental` horizon always takes everything since its last run. |
 | `MCP_CONSOLIDATION_RUN_LOG_KEEP` | `50` | Number of run-log memories each node keeps, at least 1. |
-| `MCP_CONSOLIDATION_THRESHOLD` | `50` | Read, but currently without effect: `memory_store` does not reach the counter it controls. Use the `MCP_SCHEDULE_*` settings. |
-| `MCP_CONSOLIDATION_MIN_INTERVAL` | `86400` | Read, but currently without effect, for the same reason. |
 | `MCP_CONSOLIDATION_STORE_ASSOCIATIONS` | `true` | Also writes associations as memory records; needs graph storage mode `memories_only` or `dual_write`. |
 | `MCP_TYPED_EDGES_ENABLED` | `false` | Keeps inferred relationship type labels on graph edges. |
 | `MCP_CONSOLIDATION_QUALITY_BOOST_ENABLED` | `true` | Boosts the relevance of well-connected memories during decay. |
 | `MCP_CONSOLIDATION_MIN_CONNECTIONS_FOR_BOOST` | `5` | Connections needed for that boost, 1-100. |
 | `MCP_CONSOLIDATION_QUALITY_BOOST_FACTOR` | `1.2` | Boost multiplier, 1.0-2.0. |
-| `MCP_CONSOLIDATION_MIN_CONNECTED_QUALITY` | `0.7` | Configured minimum average quality of connected memories, 0.0-1.0; read and logged, but the decay step does not apply it. |
 | `MEMORY_DECAY_WINDOW_DAYS` | `0` | Window in days for decaying confidence, used by `min_confidence` filtering and by `mode=ranked` search; `0` or less disables it. Ordinary semantic search is not reordered. |
 
 Belief derivation (runs with scheduled consolidation):
@@ -423,7 +421,7 @@ Flags contradictions between a newly stored memory and semantically similar exis
 | `MCP_QUARANTINE_NLI_THRESHOLD` | `0.7` | NLI confidence, 0.0-1.0, at which a new memory contradicting a belief is quarantined. The default heuristic backend cannot reach 0.7, so use `MCP_NLI_BACKEND=cascade` or a lower value. |
 | `MCP_QUARANTINE_MAX_BELIEFS` | `20` | Maximum beliefs compared per store, 0-1000. |
 | `MCP_QUARANTINE_CONTRADICTION_THRESHOLD` | `3` | Quarantined contradictions after which a belief is re-evaluated; the quarantined memories do not lower its confidence, so it can stay active. |
-| `MCP_CONTRADICTION_DETECTION_ENABLED` | `false` | Adds a step to `memory_quality` maintenance that treats similar memories of compatible type as contradictions, without comparing their content. With `dry_run=false` it marks the older one superseded, which hides it. Accepts only `true`. |
+| `MCP_CONTRADICTION_DETECTION_ENABLED` | `false` | Adds a step to `memory_quality` maintenance that treats similar memories of compatible type as contradictions, without comparing their content. With `dry_run=false` it marks the older one superseded, which hides it. |
 | `MCP_CONTRADICTION_SIM_MIN` | `0.4` | Lowest similarity of a pair considered by that detection. |
 | `MCP_CONTRADICTION_SIM_MAX` | `0.75` | Highest similarity of a pair considered by that detection. |
 | `MCP_CONTRADICTION_KNN_K` | `10` | Neighbours retrieved per memory during detection. |
@@ -445,9 +443,9 @@ Provider selection (shared by harvest, NLI `cascade` and search summaries):
 | `HARVEST_LLM_<NAME>_BASE_URL` | unset | OpenAI-compatible base URL of the provider. |
 | `HARVEST_LLM_<NAME>_MODEL` | unset | Model name of the provider. |
 | `HARVEST_LLM_<NAME>_API_KEY` | unset | API key of the provider; may stay unset for self-hosted endpoints. |
-| `HARVEST_LLM_PROVIDER` | `groq` | Legacy single provider; only `groq` works. Used when `HARVEST_LLM_PROVIDERS` is unset, or has no usable entry while `GROQ_API_KEY` is set. |
+| `HARVEST_LLM_PROVIDER` | `groq` | Legacy single provider for the rewriter. Only `groq` works. When `HARVEST_LLM_PROVIDERS` is unset or empty, the classifier can use `GROQ_API_KEY` directly. |
 | `HARVEST_LLM_MODEL` | `llama-3.3-70b-versatile` | Model of the legacy Groq provider. |
-| `GROQ_API_KEY` | unset | Key of the legacy Groq provider. When it is set, content goes to Groq if `HARVEST_LLM_PROVIDERS` has no usable entry. |
+| `GROQ_API_KEY` | unset | Key of the legacy Groq provider. A nonempty `HARVEST_LLM_PROVIDERS` disables this fallback, even if all entries are incomplete. |
 
 ## Machine Identification
 
@@ -573,13 +571,6 @@ These apply only to the `hybrid` backend. `MCP_HYBRID_SYNC_OWNER` accepts `http`
 | `MCP_HYBRID_DRIFT_BATCH_SIZE` | `100` | Most recently changed memories compared per drift check, at least 1; older changes beyond it are not caught by later checks (Cloudflare secondary only). |
 | `MCP_HYBRID_CAPACITY_CHECK_INTERVAL` | `3600` | Seconds between Cloudflare capacity checks, at least 60; each check is billed by D1 as a table scan. |
 | `MCP_HYBRID_MAX_EMPTY_BATCHES` | `20` | Used only by the fallback scan when the Cloudflare hash list cannot be fetched: it stops after this many consecutive batches with nothing new, once something was synced. |
-| `MCP_HYBRID_MIN_CHECK_COUNT` | `1000` | Read but not used. |
-| `MCP_HYBRID_MAX_QUEUE_SIZE` | `1000` | Legacy; read but not used. Use `MCP_HYBRID_QUEUE_SIZE`. |
-| `MCP_HYBRID_MAX_RETRIES` | `3` | Read (0-10) but not used. |
-| `MCP_HYBRID_ENABLE_HEALTH_CHECKS` | `true` | Read but not used. |
-| `MCP_HYBRID_HEALTH_CHECK_INTERVAL` | `60` | Read (seconds, at least 10) but not used. |
-| `MCP_HYBRID_FALLBACK_TO_PRIMARY` | `true` | Read but not used. |
-| `MCP_HYBRID_WARN_ON_SECONDARY_FAILURE` | `true` | Read but not used. |
 
 ## OAuth
 
@@ -628,7 +619,7 @@ The `--sse`, `--streamable-http`, `--sse-host` and `--sse-port` options of `memo
 | `MCP_HYBRID_RRF_CONSENSUS_BOOST` | `0.1` | Extra score for results found by both searches, at least 0; used with `rrf`. |
 | `MCP_SEARCH_SUMMARIZE_ENABLED` | `false` | Permits sending search results to the configured LLM providers when a call asks for a summary. |
 | `MCP_MAX_RESPONSE_CHARS` | unset | Default character limit of search and list responses of the MCP tools when a call passes none; unset or `0` means no limit. Not applied by the REST API. |
-| `MCP_SEMANTIC_DEDUP_ENABLED` | `true` | Checks new memories for semantically similar recent ones (SQLite-vec, hybrid and Milvus). Only `true` enables it; `1` or `yes` disable it. |
+| `MCP_SEMANTIC_DEDUP_ENABLED` | `true` | Checks new memories for semantically similar recent ones (SQLite-vec, hybrid and Milvus). |
 | `MCP_SEMANTIC_DEDUP_THRESHOLD` | `0.85` | Cosine similarity at which a memory counts as a duplicate. |
 | `MCP_SEMANTIC_DEDUP_TIME_WINDOW_HOURS` | `24` | How far back duplicates are looked for, in hours. |
 | `MCP_SEMANTIC_DEDUP_MODE` | `reject` | `reject` does not store the duplicate; `supersede` stores it and marks the older one superseded. |
@@ -684,7 +675,7 @@ Delta sync between instances, and TLS settings of the discovery client library.
 | `MCP_SYNC_PEER_VERIFY_SSL` | `true` | `false` disables certificate verification, so credentials and memories can be intercepted. |
 | `MCP_SYNC_EVENTLOG` | unset | `on`, `true` or `1` records changes in the event log that delta sync reads. |
 | `MCP_SYNC_PUSH_ALLOWED_AGENTS` | unset | Comma-separated agent IDs accepted on new pushed events (events the hub already holds pass); unset accepts any. The sender declares the ID itself, so this is not authentication. |
-| `MCP_PEER_VERIFY_SSL` | `true` | TLS verification in the `DiscoveryClient` library class; the running server does not use it. Any value except `true` disables it, including `1` and `yes`, unless `MCP_PEER_SSL_CA_FILE` is set. |
+| `MCP_PEER_VERIFY_SSL` | `true` | TLS verification in the `DiscoveryClient` library class; the running server does not use it. `false` disables it, and so does an empty or unknown value, unless `MCP_PEER_SSL_CA_FILE` is set. |
 | `MCP_PEER_SSL_CA_FILE` | unset | CA file for `DiscoveryClient`; not used by the running server. |
 
 ## Rate and size limits
@@ -693,7 +684,8 @@ Delta sync between instances, and TLS settings of the discovery client library.
 | --- | --- | --- |
 | `MCP_RATE_LIMIT_PER_MINUTE` | unset | MCP tool calls per minute per caller and tool; unset or `0` means unlimited. REST routes are not limited. A caller is identified by its `X-Agent-ID` header, else by IP, so this is not abuse protection. |
 | `MCP_RATE_LIMIT_<tool>` | unset | Limit for one tool, overriding the general limit. `memory server` and the `/mcp` endpoint use the full-profile name, such as `MCP_RATE_LIMIT_memory_store`; `mcp-memory-server` uses its own tool names, such as `MCP_RATE_LIMIT_store_memory`. |
-| `MCP_HTTP_MAX_BODY_BYTES` | `1048576` | Maximum request body of the HTTP server in bytes, 4096 to 1 GiB; `/api/documents` routes are exempt. Not applied to the SSE and Streamable HTTP transports. |
+| `MCP_HTTP_MAX_BODY_BYTES` | `1048576` | Maximum request body of the HTTP server in bytes, 4096 to 1 GiB. OAuth and document uploads have separate limits. The SSE and Streamable HTTP transports do not use this limit. |
+| `MCP_DOCUMENT_UPLOAD_MAX_BODY_BYTES` | `67108864` | Maximum request body in bytes for POST requests to `/api/documents/upload` and `/api/documents/batch-upload`, 4096 to 1 GiB. The 64 MiB default covers the whole batch including multipart form overhead. Larger requests return HTTP 413. |
 | `MCP_OAUTH_MAX_BODY_BYTES` | `65536` | Maximum body of `/oauth/` requests in bytes, from 1024 up to the general maximum. Unset or out of range gives 65536 even if the general maximum is lower. |
 | `MCP_OAUTH_MAX_SCOPE_LEN` | `1024` | Maximum length of the OAuth `scope` parameter, 256-8192. |
 | `MCP_OAUTH_MAX_STATE_LEN` | `4096` | Maximum length of `state`, 256-16384. |

@@ -19,6 +19,7 @@ Licensed under the MIT License. See LICENSE file in the project root for full li
 """
 import asyncio
 import logging
+import string
 import time
 from abc import ABC, abstractmethod
 from typing import List, Optional, Dict, Any, Sequence, Tuple, Set
@@ -28,6 +29,8 @@ from ..models.memory import Memory, MemoryQueryResult
 from ..models.ontology import SEARCH_HIDDEN_TYPES
 
 logger = logging.getLogger(__name__)
+
+_ASCII_LOWER_TABLE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 def _without_search_hidden(results: list[MemoryQueryResult]) -> list[MemoryQueryResult]:
@@ -42,16 +45,31 @@ def _without_search_hidden(results: list[MemoryQueryResult]) -> list[MemoryQuery
 def _matches_tag_filter(
     memory_tags: list[str] | None, tags: list[str], tag_match: str
 ) -> bool:
-    """Whether a memory's tags satisfy a search tag filter, ignoring letter case.
+    """Whether a memory's tags satisfy a tag filter, ignoring letter case.
 
     The SQL tag filters use ``LIKE``, which ignores case, and the MCP tools
     lowercase the tags they are asked for. Stored tags can still be mixed-case
     (document ingestion keeps them as typed), so a plain ``in`` here would drop
-    memories the SQL filters find. Search only: deletes keep their own matching.
+    memories the SQL filters find. ``delete_memories()`` and the backends'
+    ``delete_by_tags()`` use it too, so a dry run lists what the delete removes.
     """
     present = {tag.lower() for tag in memory_tags or []}
     found = (isinstance(tag, str) and tag.strip().lower() in present for tag in tags)
     return all(found) if tag_match == "all" else any(found)
+
+
+def _filter_fallback_tags(
+    results: list[MemoryQueryResult],
+    query: Optional[str],
+    fallback_tags: Optional[list[str]],
+) -> list[MemoryQueryResult]:
+    """Intersect a tag-only fallback's results with any query-derived tag."""
+    if not query and fallback_tags:
+        return [
+            result for result in results
+            if _matches_tag_filter(result.memory.tags, fallback_tags, "any")
+        ]
+    return results
 
 
 class StorageError(RuntimeError):
@@ -71,6 +89,10 @@ class EmbeddingModelMismatchError(RuntimeError):
         super().__init__(message)
         self.local_model = local_model
         self.remote_model = remote_model
+
+
+# What resolve_conflict(only_if_open=True) returns when the pair is no longer open.
+CONFLICT_CHANGED = "The conflict was dismissed or resolved since it was listed"
 
 
 class UntaggedCountChanged(RuntimeError):
@@ -290,9 +312,20 @@ class MemoryStorage(ABC):
         """Return unresolved conflict pairs. Default: empty (no conflict support)."""
         return []
 
-    async def resolve_conflict(self, winner_hash: str, loser_hash: str) -> Tuple[bool, str]:
-        """Resolve a conflict. Default: not supported."""
+    async def resolve_conflict(
+        self, winner_hash: str, loser_hash: str, only_if_open: bool = False
+    ) -> Tuple[bool, str]:
+        """Resolve a conflict. Default: not supported.
+
+        With only_if_open the pair must still be an open conflict; otherwise
+        nothing changes and the message is CONFLICT_CHANGED. For callers that act
+        on an earlier get_conflicts() result.
+        """
         return False, "Conflict resolution not supported by this backend"
+
+    async def dismiss_conflict(self, hash_a: str, hash_b: str) -> Tuple[bool, str]:
+        """Close a conflict that is not one. Default: not supported."""
+        return False, "Conflict dismissal not supported by this backend"
 
     async def reconcile_conflict_tags(self, dry_run: bool = True) -> Dict[str, Any]:
         """Clear conflict:unresolved from current memories with no current partner (#1840).
@@ -669,7 +702,8 @@ class MemoryStorage(ABC):
         Args:
             content_hash: Specific memory hash to delete (ignores other filters if provided)
             tags: List of tags to filter by
-            tag_match: "any" to match ANY tag, "all" to match ALL tags (default: "any")
+            tag_match: "any" to match ANY tag, "all" to match ALL tags (default: "any").
+                Both ignore letter case.
             before: Delete memories created before this ISO date (YYYY-MM-DD)
             after: Delete memories created after this ISO date (YYYY-MM-DD)
             dry_run: If True, preview deletions without executing (default: False)
@@ -852,15 +886,8 @@ class MemoryStorage(ABC):
 
                     for memory in all_memories:
                         # Tag filter
-                        if tags:
-                            if tag_match == "any":
-                                # Match ANY tag
-                                if not any(tag in memory.tags for tag in tags):
-                                    continue
-                            else:  # tag_match == "all"
-                                # Match ALL tags
-                                if not all(tag in memory.tags for tag in tags):
-                                    continue
+                        if tags and not _matches_tag_filter(memory.tags, tags, tag_match):
+                            continue
 
                         # Time filters
                         created_at = memory.created_at
@@ -1096,6 +1123,10 @@ class MemoryStorage(ABC):
         """Search memories. Default implementation uses retrieve."""
         return await self.retrieve(query, n_results)
 
+    def listing_tag_key(self, tag: str) -> str:
+        """Return the comparison key used when get_all_memories filters tags."""
+        return tag.strip().translate(_ASCII_LOWER_TABLE)
+
     # NOTE: ``include_embeddings`` is a new kwarg (see #881). The three
     # overriding subclasses (sqlite_vec, hybrid, cloudflare) still carry
     # their pre-#881 signatures and will be updated in the follow-up PR
@@ -1182,6 +1213,15 @@ class MemoryStorage(ABC):
         # Default implementation: search then count
         memories = await self.search_by_tag(tags)
         return len(memories)
+
+    async def count_memories_before_date(self, before_date: date) -> int:
+        """Count what ``delete_before_date`` without a tag would delete.
+
+        A failed read raises. Returning 0 would tell the caller nothing matches.
+        """
+        raise NotImplementedError(
+            "count_memories_before_date not supported by this backend"
+        )
 
     async def count_untagged_memories(self) -> int:
         """Count memories with no tags (NULL, empty string, or whitespace only)."""
@@ -1433,6 +1473,7 @@ class MemoryStorage(ABC):
         store: Optional[str] = "default",
         agent_id: Optional[str] = None,
         as_of: Optional[str] = None,
+        fallback_tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Unified memory search with flexible modes and filters.
@@ -1448,6 +1489,7 @@ class MemoryStorage(ABC):
             after: Return memories created after this ISO date (YYYY-MM-DD)
             before: Return memories created before this ISO date (YYYY-MM-DD)
             tags: Filter to memories with any of these tags
+            fallback_tags: Additional any-match tag group for tag-only fallback
             quality_boost: Quality weight for reranking 0.0-1.0 (0.0=pure semantic, 1.0=pure quality)
             limit: Maximum number of results to return (default: 10)
             include_debug: Include debug information in response (default: False)
@@ -1814,6 +1856,8 @@ class MemoryStorage(ABC):
                         f"agent:{agent_id}" in (result.memory.tags or [])):
                         filtered_results.append(result)
                 results = filtered_results
+
+            results = _filter_fallback_tags(results, query, fallback_tags)
 
             # Limit results
             results = results[:limit]

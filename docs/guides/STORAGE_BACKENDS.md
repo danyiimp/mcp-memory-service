@@ -76,7 +76,12 @@ pip install -e ".[full]"
 - Default configuration: sync every 5 minutes, batch size 100
 
 ### Recommended Configuration:
-Set `MCP_HYBRID_SYNC_OWNER=http` so that **only the HTTP server** performs Cloudflare sync. The MCP server (Claude Desktop) then runs in pure SQLite-vec mode and doesn't need Cloudflare credentials in `claude_desktop_config.json`. This is the correct separation of concerns: Claude Desktop = memory access, HTTP server = sync infrastructure.
+By default, each process uploads only the memories it writes itself. For the MCP server a client starts with `memory server`, there are two ways to run it next to the HTTP server:
+
+- **`hybrid` with the Cloudflare credentials** in its environment: it syncs its own writes. Without the credentials it exits at startup.
+- **`sqlite_vec` on the same database**: it needs no credentials, and its writes stay local until the HTTP server pushes them. Either call `POST /api/sync/force` there, or let it forward new writes on a schedule: set `MCP_SYNC_EVENTLOG=on` for both processes and `MCP_SYNC_SCHEDULE=15m` for the HTTP server. The schedule covers what is written after its first cycle.
+
+`MCP_HYBRID_SYNC_OWNER=http` switches `mcp-memory-server` to the local database, but it still needs the credentials to start. `memory server` ignores the setting.
 
 ### HTTP Secondary Backend (Alternative to Cloudflare):
 For self-hosted or on-premise deployments, the Hybrid backend can sync to a remote HTTP MCP Memory Service instead of Cloudflare:
@@ -262,23 +267,9 @@ All four backends expose identical capabilities via the `MemoryStorage` interfac
 
 ## Migration Between Backends
 
-Migration scripts live in `scripts/migration/`. Not every direction has a dedicated script — the supported paths are below.
-
-### SQLite-vec → Cloudflare
-```bash
-python scripts/migration/migrate_to_cloudflare.py migrate \
-  --source sqlite_vec \
-  --source-path /path/to/your/sqlite_vec.db
-```
-Reads from your local `.db`, writes to D1 + Vectorize. Preserves content, embeddings, tags, timestamps, and metadata. Use the `export` / `import` subcommands instead of `migrate` if you want an intermediate JSON file (useful for backup before cutting over).
-
-### Cloudflare → SQLite-vec
-**No dedicated script exists.** The workaround is to run the service in `hybrid` mode temporarily: set `MCP_MEMORY_STORAGE_BACKEND=hybrid` and let the background sync populate a local SQLite-vec database from Cloudflare. Then switch `MCP_MEMORY_STORAGE_BACKEND=sqlite_vec` once the local file is populated.
-
-If you need a fully offline migration, export memories via the REST API (`GET /api/memories`) and re-import them with a small custom script. Open an issue if this is a blocker — a dedicated Cloudflare → SQLite-vec script is a reasonable feature request.
-
-### SQLite-vec → Hybrid / Cloudflare → Hybrid
-Hybrid startup pulls Cloudflare memories that are missing from the local SQLite-vec store; it does not upload a local database that already exists. For a clean cutover from SQLite-vec, run the SQLite-vec → Cloudflare migration above first, then set `MCP_MEMORY_STORAGE_BACKEND=hybrid` and restart. From Cloudflare, just switching to `hybrid` is enough — the local database is repopulated from the cloud.
+Follow the [storage migration guide](../migration/storage-backends.md) for
+backup, cutover and verification steps. If a copied database fails to open,
+see [database transfer issues](../troubleshooting/database-transfer-migration.md).
 
 ### ChromaDB → SQLite-vec (historical)
 ChromaDB is no longer a supported backend and no current release ships a conversion script. Convert the old database with the v7.6.0 release on the [`chromadb-legacy-final`](https://github.com/doobidoo/mcp-memory-service/tree/chromadb-legacy-final) tag, then upgrade:
@@ -292,8 +283,6 @@ python scripts/migration/migrate_chroma_to_sqlite.py \
   --chroma-path /path/to/chroma_db --sqlite-path ~/chroma_export.db
 ```
 See [`chromadb-migration.md`](chromadb-migration.md) for the full legacy migration guide.
-
-See [`docs/guides/migration.md`](migration.md) for operational details and [`docs/troubleshooting/database-transfer-migration.md`](../troubleshooting/database-transfer-migration.md) for recovery scenarios.
 
 ## Configuration Reference
 
@@ -344,7 +333,7 @@ export CLOUDFLARE_VECTORIZE_INDEX="mcp-memory-index"
 # export CLOUDFLARE_EMBEDDING_MODEL=@cf/baai/bge-base-en-v1.5
 ```
 
-Setup details: [`docs/troubleshooting/cloudflare-api-token-setup.md`](../troubleshooting/cloudflare-api-token-setup.md).
+Setup details: [Cloudflare token permissions](../cloudflare-setup.md#step-2-configure-api-token).
 
 ### Hybrid
 ```bash
@@ -356,7 +345,7 @@ export CLOUDFLARE_ACCOUNT_ID="your-account-id"
 export CLOUDFLARE_D1_DATABASE_ID="your-d1-db-id"
 export CLOUDFLARE_VECTORIZE_INDEX="mcp-memory-index"
 
-# Recommended: only the HTTP server syncs to Cloudflare
+# mcp-memory-server then uses the local database only; memory server ignores this
 export MCP_HYBRID_SYNC_OWNER=http
 
 # Optional sync tuning
@@ -365,7 +354,7 @@ export MCP_HYBRID_SYNC_OWNER=http
 # export MCP_HYBRID_SYNC_ON_STARTUP=true
 ```
 
-**Claude Desktop config (hybrid with `MCP_HYBRID_SYNC_OWNER=http` on the HTTP server):**
+**Claude Desktop config without Cloudflare credentials** (the HTTP server runs `hybrid` on the same database):
 ```json
 {
   "mcpServers": {
@@ -373,13 +362,13 @@ export MCP_HYBRID_SYNC_OWNER=http
       "command": "python",
       "args": ["-m", "mcp_memory_service.server"],
       "env": {
-        "MCP_MEMORY_STORAGE_BACKEND": "hybrid"
+        "MCP_MEMORY_STORAGE_BACKEND": "sqlite_vec"
       }
     }
   }
 }
 ```
-No Cloudflare token needed in the MCP server's env when the HTTP server owns sync — the MCP server reads directly from SQLite-vec and the HTTP server (with the `.env` file) handles all Cloudflare I/O.
+This MCP server works on the local database only. How its memories reach Cloudflare: [Recommended Configuration](#recommended-configuration). To let it sync them itself, use `hybrid` and add the four `CLOUDFLARE_*` variables to `env`.
 
 ### Milvus
 ```bash
@@ -452,8 +441,8 @@ Start: Choose Storage Backend
 | Issue | Backend | Fix |
 |-------|---------|-----|
 | `database is locked` under concurrent HTTP + MCP access | sqlite_vec, hybrid | Set `MCP_MEMORY_SQLITE_PRAGMAS=busy_timeout=15000,cache_size=20000` (WAL is already the default), restart both servers |
-| Cloudflare 401 on MCP server startup | hybrid | Set `MCP_HYBRID_SYNC_OWNER=http` so MCP server skips Cloudflare init entirely |
-| Cloudflare 403 / sync stopped working | cloudflare, hybrid | IPv6 token allowlist mismatch — see [cloudflare-ipv6-issue](../troubleshooting/cloudflare-authentication.md) |
+| Cloudflare 401 on MCP server startup | hybrid | Check the token. For a client that should not talk to Cloudflare, set `MCP_MEMORY_STORAGE_BACKEND=sqlite_vec`; `memory server` ignores `MCP_HYBRID_SYNC_OWNER` |
+| Cloudflare 403 / sync stopped working | cloudflare, hybrid | Check permissions and IP filters in [Cloudflare authentication](../troubleshooting/cloudflare-authentication.md) |
 | Token rotation didn't take effect | cloudflare, hybrid | Rotating the token in the Cloudflare dashboard does **not** update local `.env` — update `CLOUDFLARE_API_TOKEN` manually and restart |
 | Wrong backend reported on startup | any | Run `python scripts/validation/diagnose_backend_config.py` |
 | Sync not running in hybrid mode | hybrid | Check the HTTP server logs; verify `MCP_HYBRID_SYNC_ON_STARTUP` and that the HTTP server (not just MCP) is running |
@@ -462,7 +451,6 @@ Full troubleshooting index: [`docs/troubleshooting/`](../troubleshooting/).
 
 ## Documentation Links
 - [SQLite-vec Backend Deep Dive](../sqlite-vec-backend.md)
-- [Migration Guide](migration.md)
+- [Storage migration guide](../migration/storage-backends.md)
 - [Setup Guide](../setup-guide.md)
-- [Cloudflare API Token Setup](../troubleshooting/cloudflare-api-token-setup.md)
-- [Sync Issues Troubleshooting](../troubleshooting/sync-issues.md)
+- [Cloudflare API Token Setup](../cloudflare-setup.md#step-2-configure-api-token)

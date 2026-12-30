@@ -1,6 +1,8 @@
 name: Localized Site
 
 on:
+  schedule:
+    - cron: "43 22 * * *"
   workflow_call:
     outputs:
       changed:
@@ -44,5 +46,8 @@ jobs:
       - name: Check generated pages and language metadata
         run: |
           python3 scripts/maintenance/generate_localized_site.py --check
+      - name: Run site tests
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
           python3 -m unittest discover -s tests/ci -p test_localized_site.py -v
           python3 -m unittest discover -s tests/ci -p test_demo_page.py -v
