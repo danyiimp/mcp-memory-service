@@ -135,16 +135,26 @@ somewhere else, and give it a **file** path — pointing it at a directory is
 rejected with an explanatory error rather than sqlite's "unable to open database
 file".
 
+### Build Variants
+
+The default build contains SQLite-vec and ONNX Runtime for embeddings, without PyTorch.
+
+```bash
+# Smaller image, published as :slim
+docker build -f tools/docker/Dockerfile.slim -t mcp-memory-service:slim .
+
+# With PyTorch and sentence-transformers, for other embedding models
+docker build -f tools/docker/Dockerfile -t mcp-memory-service:full \
+  --build-arg INSTALL_EXTRA="[sqlite-ml]" .
+
+# Skip the model download at build time; the first start downloads it instead
+docker build -f tools/docker/Dockerfile -t mcp-memory-service \
+  --build-arg SKIP_MODEL_DOWNLOAD=true .
+```
+
 ### Using Specific Docker Images
 
 ```bash
-# Use pre-built Glama deployment image
-docker run -d -p 8000:8000 \
-  -v $(pwd)/data:/app/data \
-  -e MCP_API_KEY=your-api-key \
-  --name memory-service \
-  mcp-memory-service:glama
-
 # Use SQLite-vec optimized image
 docker run -d -p 8000:8000 \
   -v $(pwd)/data:/app/sqlite_db \
@@ -162,7 +172,7 @@ docker run -d -p 8000:8000 \
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MCP_MEMORY_STORAGE_BACKEND` | `sqlite_vec` | Storage backend (`sqlite_vec`, `cloudflare`, `hybrid`) |
-| `MCP_HTTP_HOST` | not used | In `http` mode the image always binds `0.0.0.0`. The setting applies to `memory launch` and defaults to `127.0.0.1` there |
+| `MCP_HTTP_HOST` | unset | Bind address in `http` mode; unset means all interfaces. With `127.0.0.1` a published port does not reach the server; use it only with host networking |
 | `MCP_HTTP_PORT` | `8000` | HTTP server port |
 | `MCP_HTTP_ROOT_PATH` | empty | External path prefix removed by a reverse proxy, such as `/memory` |
 | `MCP_MODE` | `mcp` | `mcp`, `http` or `streamable-http` |
@@ -706,5 +716,5 @@ docker push mcp-memory-service:latest
 ## Related Documentation
 
 - [Setup Guide](../setup-guide.md) - General installation instructions
-- [Multi-Client Setup](../integration/multi-client.md) - Multi-client configuration
+- [Multi-Client Setup](../integrations/multi-client.md) - Multi-client configuration
 - [Troubleshooting](../troubleshooting/general.md) - Docker-specific troubleshooting

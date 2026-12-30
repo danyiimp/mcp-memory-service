@@ -89,7 +89,12 @@ except ImportError:
     SENTENCE_TRANSFORMERS_AVAILABLE = False
     SentenceTransformer = None  # type: ignore
 
-from .base import MemoryStorage, UntaggedCountChanged
+from .base import (
+    CONFLICT_CHANGED,
+    MemoryStorage,
+    UntaggedCountChanged,
+    _matches_tag_filter,
+)
 from .semantic_dedup import (
     NEAR_IDENTICAL_DEFAULT,
     SUPERSEDE_REASON,
@@ -839,7 +844,12 @@ class MilvusMemoryStorage(MemoryStorage):
                     "Milvus Lite reconnect succeeded; %s retried OK", method_name,
                 )
                 return result
-            logger.exception("Milvus RPC failed on %s: %s", method_name, _sanitize_log_value(exc))
+            logger.error(
+                "Milvus RPC failed on %s: %s\n%s",
+                method_name,
+                _sanitize_log_value(exc),
+                _sanitize_log_value(traceback.format_exc()),
+            )
             raise
 
     @staticmethod
@@ -1569,7 +1579,10 @@ class MilvusMemoryStorage(MemoryStorage):
         return list(partners)
 
     async def _fetch_memories(self, hashes: List[str]) -> Dict[str, Memory]:
-        """Read rows by id, tombstoned ones included; callers decide liveness."""
+        """Read rows by id, tombstoned ones included; callers decide liveness.
+
+        Strong consistency, because the conflict checks run right after writes.
+        """
         found: Dict[str, Memory] = {}
         ids = list(dict.fromkeys(h for h in hashes if h))
         for start in range(0, len(ids), 1000):
@@ -1578,6 +1591,7 @@ class MilvusMemoryStorage(MemoryStorage):
                 collection_name=self.collection_name,
                 ids=ids[start:start + 1000],
                 output_fields=list(self._OUTPUT_FIELDS),
+                consistency_level="Strong",
             )
             for row in rows or []:
                 memory = self._entity_to_memory(row)
@@ -1629,8 +1643,21 @@ class MilvusMemoryStorage(MemoryStorage):
 
     async def _has_current_partner(self, content_hash: str) -> bool:
         """Whether any contradicts partner of ``content_hash`` is current. Raises on a failed read."""
-        partners = await self._fetch_memories(await self._contradicts_partners(content_hash))
-        return any(self._is_recallable_memory(p) for p in partners.values())
+        partners = await self._contradicts_partners(content_hash)
+        if not partners:
+            return False
+        # The scan can still show an edge that was just relabelled or deleted.
+        graph = await self._get_graph_storage()
+        edges = await graph.edges_between(
+            content_hash, partners, ["source_hash", "target_hash", "relationship_type"]
+        )
+        linked = {
+            h for edge in edges
+            if edge["relationship_type"] == "contradicts"
+            for h in (edge["source_hash"], edge["target_hash"])
+        }
+        memories = await self._fetch_memories([p for p in partners if p in linked])
+        return any(self._is_recallable_memory(p) for p in memories.values())
 
     async def _conflict_tag_is_stale(self, content_hash: str) -> bool:
         """The memory is current, tagged, and has no current partner left."""
@@ -1887,8 +1914,69 @@ class MilvusMemoryStorage(MemoryStorage):
             "source_hash", hashes, ["partially_superseded_by"], store
         )
 
+    async def dismiss_conflict(self, hash_a: str, hash_b: str) -> Tuple[bool, str]:
+        """Dismiss a conflict that is not one: keep both memories, close the pair.
+
+        Same outcome as on sqlite_vec: the contradicts edges become ``related``
+        ones that record the dismissal, and each memory loses
+        conflict:unresolved unless it still contradicts another current memory.
+        """
+        if not self._ensure_initialized():
+            return False, "Milvus storage not initialized"
+        async with self._versioned_lineage_lock():
+            return await self._dismiss_listed_pair(hash_a, hash_b)
+
+    async def _dismiss_listed_pair(self, hash_a: str, hash_b: str) -> Tuple[bool, str]:
+        """The body of dismiss_conflict(). The caller holds the lineage lock."""
+        try:
+            edges = await self._listed_conflict_edges(hash_a, hash_b)
+            if not edges:
+                return False, f"No unresolved conflict between {hash_a} and {hash_b}"
+            graph = await self._get_graph_storage()
+            await graph.relabel_edges(
+                edges,
+                "related",
+                {"dismissed_from": "contradicts", "dismissed_at": time.time()},
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("dismiss_conflict error: %s", _sanitize_log_value(exc))
+            return False, f"Failed to dismiss conflict: {exc}"
+        message = f"Conflict dismissed: {hash_a[:8]} and {hash_b[:8]} both stay current"
+        await self._clear_stale_conflict_tags([hash_a, hash_b])
+        if await self._any_stale_conflict_tag([hash_a, hash_b]):
+            message += (
+                ". A conflict:unresolved tag could not be cleared; "
+                "memory_quality maintain with dry_run=false clears it"
+            )
+        logger.info("%s", _sanitize_log_value(message))
+        return True, message
+
+    async def _any_stale_conflict_tag(self, hashes: List[str]) -> bool:
+        """Whether a tag survived the cleanup. A failed read counts as yes."""
+        try:
+            for content_hash in hashes:
+                if await self._conflict_tag_is_stale(content_hash):
+                    return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Cannot check conflict tags: %s", _sanitize_log_value(exc))
+            return True
+        return False
+
+    async def _listed_conflict_edges(
+        self, hash_a: str, hash_b: str
+    ) -> List[Dict[str, Any]]:
+        """The contradicts edges of a listed pair, else []. Raises on a failed read."""
+        memories = await self._fetch_memories([hash_a, hash_b])
+        current = [m for m in memories.values() if self._is_recallable_memory(m)]
+        tagged = any("conflict:unresolved" in m.tags for m in current)
+        if len(current) != 2 or not tagged:
+            return []
+        graph = await self._get_graph_storage()
+        edges = await graph.edges_between(hash_a, [hash_b])
+        return [e for e in edges if e["relationship_type"] == "contradicts"]
+
     async def resolve_conflict(
-        self, winner_hash: str, loser_hash: str
+        self, winner_hash: str, loser_hash: str, only_if_open: bool = False
     ) -> Tuple[bool, str]:
         """Resolve a conflict: mark loser as superseded, boost winner.
 
@@ -1899,10 +1987,27 @@ class MilvusMemoryStorage(MemoryStorage):
           loser's other partners lose it once they have none left, as on
           sqlite_vec (#1840, #2169)
         - The contradicts edge is deleted from the graph
+
+        With only_if_open a pair that is no longer listed is left alone and the
+        message is CONFLICT_CHANGED. The lineage lock keeps a dismissal in this
+        process out between the check and the writes. Milvus has no transaction,
+        so another process on the same server can still get in between.
         """
         if not self._ensure_initialized():
             return False, "Milvus storage not initialized"
+        async with self._versioned_lineage_lock():
+            if only_if_open:
+                try:
+                    if not await self._listed_conflict_edges(winner_hash, loser_hash):
+                        return False, CONFLICT_CHANGED
+                except Exception as exc:  # noqa: BLE001
+                    return False, f"Failed to check the conflict: {exc}"
+            return await self._supersede_loser(winner_hash, loser_hash)
 
+    async def _supersede_loser(
+        self, winner_hash: str, loser_hash: str
+    ) -> Tuple[bool, str]:
+        """The writes of resolve_conflict(). The caller holds the lineage lock."""
         # Verify both exist
         winner = await self.get_by_hash(winner_hash)
         loser = await self.get_by_hash(loser_hash)
@@ -1912,42 +2017,22 @@ class MilvusMemoryStorage(MemoryStorage):
             return False, f"Loser memory {loser_hash} not found"
 
         # Mark loser as superseded
-        loser_meta = dict(loser.metadata or {})
-        loser_meta["superseded_by"] = winner_hash
         loser_tags = [t for t in loser.tags if t != "conflict:unresolved"]
-        try:
-            ok, msg = await self.update_memory_metadata(
-                content_hash=loser_hash,
-                updates={"tags": loser_tags, "metadata": loser_meta},
-                preserve_timestamps=True,
-            )
-            if not ok:
-                return False, f"Failed to update loser: {msg}"
-        except Exception as exc:
-            return False, f"Failed to update loser: {exc}"
+        error = await self._write_resolved(
+            "loser", loser, {"superseded_by": winner_hash}, tags=loser_tags
+        )
+        if error:
+            return False, error
 
         # Boost winner confidence / quality
-        winner_meta = dict(winner.metadata or {})
-        winner_meta["quality_score"] = max(
-            winner_meta.get("quality_score", 0.5), 0.8
+        quality = max((winner.metadata or {}).get("quality_score", 0.5), 0.8)
+        error = await self._write_resolved(
+            "winner", winner, {"quality_score": quality}
         )
-        try:
-            ok, msg = await self.update_memory_metadata(
-                content_hash=winner_hash,
-                updates={"metadata": winner_meta},
-                preserve_timestamps=True,
-            )
-            if not ok:
-                return False, f"Failed to update winner: {msg}"
-        except Exception as exc:
-            return False, f"Failed to update winner: {exc}"
+        if error:
+            return False, error
 
-        # Delete the contradicts edge from graph
-        try:
-            graph = await self._get_graph_storage()
-            await graph.delete_association(winner_hash, loser_hash)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to delete conflict edge (non-fatal): %s", _sanitize_log_value(exc))
+        await self._delete_conflict_edge(winner_hash, loser_hash)
 
         # With the edge gone, the winner keeps the tag only for another current
         # partner; the loser's other partners are checked the same way.
@@ -1957,6 +2042,32 @@ class MilvusMemoryStorage(MemoryStorage):
             "Conflict resolved: %s wins over %s", winner_hash[:8], loser_hash[:8]
         )
         return True, f"Conflict resolved: {winner_hash[:8]} supersedes {loser_hash[:8]}"
+
+    async def _write_resolved(
+        self, role: str, memory: Memory, metadata: Dict[str, Any], **updates: Any
+    ) -> Optional[str]:
+        """Write one side of a resolve. Returns the failure text, or None."""
+        updates["metadata"] = {**(memory.metadata or {}), **metadata}
+        try:
+            ok, msg = await self.update_memory_metadata(
+                content_hash=memory.content_hash,
+                updates=updates,
+                preserve_timestamps=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, msg = False, str(exc)
+        return None if ok else f"Failed to update {role}: {msg}"
+
+    async def _delete_conflict_edge(self, winner_hash: str, loser_hash: str) -> None:
+        """Remove the pair's edges after a resolve. A failure is only logged."""
+        try:
+            graph = await self._get_graph_storage()
+            await graph.delete_association(winner_hash, loser_hash)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to delete conflict edge (non-fatal): %s",
+                _sanitize_log_value(exc),
+            )
 
     # -- Semantic dedup ------------------------------------------------------
 
@@ -2471,7 +2582,11 @@ class MilvusMemoryStorage(MemoryStorage):
             return True, annotate_store_message(message, supersede_hash)
 
         except Exception as exc:  # noqa: BLE001 — contract requires (bool, str) not a raise
-            logger.error("Failed to store memory: %s\n%s", _sanitize_log_value(exc), traceback.format_exc())
+            logger.error(
+                "Failed to store memory: %s\n%s",
+                _sanitize_log_value(exc),
+                _sanitize_log_value(traceback.format_exc()),
+            )
             return False, f"Failed to store memory: {exc}"
 
     async def _prepare_batch_entity(
@@ -2974,12 +3089,9 @@ class MilvusMemoryStorage(MemoryStorage):
         if refused:
             return 0, f"Store-scoped delete is not supported by this collection", []
 
-        tag_filter, matched = self._tag_like_clauses(tags, joiner="or")
-        if not matched:
-            return 0, f"No memories found matching any of the {len(tags)} tags", []
-
+        # ``like`` is case-sensitive, so _collect_hashes compares the tags (#2399).
         hashes = await self._collect_hashes(
-            self._combine_filter(tag_filter, self._store_filter(confine_to)),
+            self._combine_filter('tags != ""', self._store_filter(confine_to)),
             any_of_tags=tags,
         )
         if not hashes:
@@ -3052,6 +3164,15 @@ class MilvusMemoryStorage(MemoryStorage):
         )
         return count, f"Deleted {count} memories from {start_date} to {end_date}{suffix}"
 
+    async def count_memories_before_date(self, before_date: date) -> int:
+        """Count what ``delete_before_date`` without a tag would delete."""
+        if not self._ensure_initialized():
+            raise RuntimeError("Milvus storage not initialized")
+        before_ts = datetime.combine(before_date, datetime.min.time()).timestamp()
+        return len(await self._collect_hashes(
+            f"created_at < {before_ts}", require_live=True,
+        ))
+
     async def delete_before_date(
         self,
         before_date: date,
@@ -3076,6 +3197,7 @@ class MilvusMemoryStorage(MemoryStorage):
         count, _ = await self._delete_matching_parts(
             filter_expr,
             f"Deleted {{count}} memories before {before_date}{suffix}",
+            require_live=True,
             any_of_tags=[tag] if tag else None,
         )
         return count, f"Deleted {count} memories before {before_date}{suffix}"
@@ -3139,14 +3261,13 @@ class MilvusMemoryStorage(MemoryStorage):
         a ``like`` pattern, and Milvus has not handled escaped wildcards the
         same way in every server version (milvus-io/milvus#43864). On a read an
         over-match shows one extra row; on a delete it removes one, so the
-        delete paths do not rely on the server alone (#1684).
+        delete paths do not rely on the server alone (#1684). The re-check
+        ignores letter case, as ``delete_memories()`` does (#2399).
         """
         output_fields = ["id"]
         if require_live:
             output_fields.append("metadata")
-        wanted = None
         if any_of_tags is not None:
-            wanted = {t.strip() for t in any_of_tags if isinstance(t, str) and t.strip()}
             output_fields.append("tags")
         rows = await self._drain_rows(filter_expr, output_fields)
         return [
@@ -3154,7 +3275,10 @@ class MilvusMemoryStorage(MemoryStorage):
             for row in rows
             if row.get("id")
             and (not require_live or self._row_is_live(row))
-            and (wanted is None or not wanted.isdisjoint(_string_to_tags(row.get("tags"))))
+            and (
+                any_of_tags is None
+                or _matches_tag_filter(_string_to_tags(row.get("tags")), any_of_tags, "any")
+            )
         ]
 
     # -- Reads ---------------------------------------------------------------
@@ -4327,6 +4451,33 @@ class MilvusMemoryStorage(MemoryStorage):
             }
         return response
 
+    def _search_request_filter(
+        self,
+        request: Dict[str, Any],
+        start_time: Optional[float],
+        end_time: Optional[float],
+    ) -> Tuple[str, Optional[str]]:
+        """Build the caller's filter and the optional tag fallback intersection."""
+        combined_filter, error = self._search_filter(
+            start_time,
+            end_time,
+            request["tags"],
+            request["tag_match"],
+            request["store"],
+            request["agent_id"],
+        )
+        if error:
+            return combined_filter, error
+
+        if not request["query"] and request["fallback_tags"]:
+            fallback_filter, matched = self._tag_like_clauses(
+                request["fallback_tags"], joiner="or"
+            )
+            if not matched:
+                return "", "No valid fallback tags"
+            combined_filter = self._combine_filter(combined_filter, fallback_filter)
+        return combined_filter, None
+
     async def _search_impl(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Run one search call. The public method only adapts its signature."""
         def _error(message: str) -> Dict[str, Any]:
@@ -4349,14 +4500,7 @@ class MilvusMemoryStorage(MemoryStorage):
         as_of_ts, error = self._search_as_of(request["as_of"])
         if error:
             return _error(error)
-        combined_filter, error = self._search_filter(
-            start_time,
-            end_time,
-            request["tags"],
-            request["tag_match"],
-            request["store"],
-            request["agent_id"],
-        )
+        combined_filter, error = self._search_request_filter(request, start_time, end_time)
         if error:
             return _error(error)
 
@@ -4443,12 +4587,14 @@ class MilvusMemoryStorage(MemoryStorage):
         store: str = "default",
         agent_id: Optional[str] = None,
         as_of: Optional[str] = None,
+        fallback_tags: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Unified memory search with Milvus-native filtering.
 
         Pushes time and tag filters into Milvus filter expressions for
         server-side filtering instead of Python-side post-filtering.
         Supports all modes: semantic, exact, hybrid, ranked.
+        ``fallback_tags`` adds an any-match group to a tag-only fallback.
 
         ``agent_id`` is pushed into the Milvus filter before candidate
         selection, matching native list/count filtering. Collections created
@@ -4466,6 +4612,7 @@ class MilvusMemoryStorage(MemoryStorage):
             "limit": limit,
             "tags": tags,
             "tag_match": tag_match,
+            "fallback_tags": fallback_tags,
             "time_expr": time_expr,
             "after": after,
             "before": before,
@@ -4569,8 +4716,8 @@ class MilvusMemoryStorage(MemoryStorage):
             expected_count=expected_count,
         )
 
-    async def get_type_counts(self) -> Dict[str, int]:
-        """Return memory counts grouped by memory_type.
+    async def get_type_counts(self, store: Optional[str] = None) -> Dict[str, int]:
+        """Return memory counts grouped by memory_type within the requested store.
 
         Mirrors the SQLite aggregate the analytics endpoint prefers, including
         its mapping of NULL/empty types to ``"untyped"``. Without this the
@@ -4580,9 +4727,12 @@ class MilvusMemoryStorage(MemoryStorage):
         if not self._ensure_initialized():
             return {}
 
+        refused, confine_to = self._store_scope(store)
+        if refused:
+            return {}
         try:
             rows = await self._drain_rows(
-                "", ["id", "memory_type", "metadata"],
+                self._store_filter(confine_to) or "", ["id", "memory_type", "metadata"],
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("get_type_counts failed: %s", _sanitize_log_value(exc))
@@ -5261,6 +5411,10 @@ class MilvusMemoryStorage(MemoryStorage):
 
     async def get_recent_memories(self, n: int = 10) -> List[Memory]:
         return await self.get_all_memories(limit=n, offset=0)
+
+    def listing_tag_key(self, tag: str) -> str:
+        """Use the same case-sensitive comparison as the Milvus tag filter."""
+        return tag.strip()
 
     async def get_all_memories(
         self,

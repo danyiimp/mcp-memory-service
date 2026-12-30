@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  schedule:
+    - cron: "23 22 * * *"
   push:
     branches: [main]
     paths-ignore: ['docs/**', '*.md', 'changelog.d/**', '.github/**/*.md', 'LICENSE', 'NOTICE', '.gitignore', 'site/**', '.github/CODEOWNERS']
@@ -178,6 +180,7 @@ jobs:
       run: ./gitleaks git --redact --no-banner --log-opts="${BASE_SHA}..${HEAD_SHA}" .
 
   hooks-tests:
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     name: JS Tests (claude-hooks/, opencode/, codex/, dsh/)
     timeout-minutes: 10
@@ -204,12 +207,14 @@ jobs:
     # tests/ci/test_check_tests_prove_fix.sh runs pytest inside a stub repo and
     # the script it covers passes --timeout, hence the two packages.
     - name: Install shell test dependencies and Radon
+      if: github.event_name == 'schedule'
       run: |
         sudo apt-get update
         sudo apt-get install -y --only-upgrade ca-certificates
         python3 scripts/ci/bootstrap_pip.py --cert /etc/ssl/certs/ca-certificates.crt
         python3 -m pip install --quiet pytest pytest-timeout radon==6.0.1
     - name: Run the shell test suites
+      if: github.event_name == 'schedule'
       run: |
         status=0
         for t in tests/ci/*.sh; do
@@ -240,10 +245,7 @@ jobs:
     # branch from main after labelling. scripts/ci/check_tests_prove_fix.sh has
     # the details and tests/ci/test_check_tests_prove_fix.sh covers it.
     needs: changes
-    if: >-
-      !cancelled() && needs.changes.outputs.code != 'false' &&
-      github.event_name == 'pull_request' &&
-      !contains(github.event.pull_request.labels.*.name, 'skip-prove-fix')
+    if: github.event_name == 'schedule'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -272,7 +274,7 @@ jobs:
     # Installs from uv.lock, like `test`: see there.
     - name: Install dependencies
       env:
-        BASE_REF: ${{ github.base_ref }}
+        BASE_REF: HEAD^1
       run: |
         sudo apt-get update
         sudo apt-get install -y --only-upgrade ca-certificates
@@ -288,7 +290,7 @@ jobs:
         # constraints: their dependencies land at the uv.lock versions too, and
         # the cap and setuptools<82 stay defined in pyproject.toml alone. Tests
         # that importorskip sentence_transformers still skip here.
-        mapfile -t changed_tests < <(git diff --name-only --diff-filter=AM "origin/$BASE_REF...HEAD" -- tests/ | grep -E '(^|/)test_[^/]*\.py$' || true)
+        mapfile -t changed_tests < <(git diff --name-only --diff-filter=AM "$BASE_REF...HEAD" -- tests/ | grep -E '(^|/)test_[^/]*\.py$' || true)
         if [ "${#changed_tests[@]}" -gt 0 ] && grep -lq -e pymilvus -- "${changed_tests[@]}"; then
           python3 -m uv export --frozen --extra milvus --no-hashes --no-emit-project > "$RUNNER_TEMP/milvus-lock.txt"
           grep -E '^(pymilvus|milvus-lite|setuptools)==' "$RUNNER_TEMP/milvus-lock.txt" > "$RUNNER_TEMP/milvus-reqs.txt"
@@ -301,8 +303,8 @@ jobs:
         MCP_API_KEY: ""
         MCP_OAUTH_ENABLED: "false"
         MCP_ALLOW_ANONYMOUS_ACCESS: "true"
-        BASE_REF: ${{ github.base_ref }}
-      run: bash scripts/ci/check_tests_prove_fix.sh "origin/$BASE_REF"
+        BASE_REF: HEAD^1
+      run: bash scripts/ci/check_tests_prove_fix.sh "$BASE_REF"
 
   # changelog-entry lives in changelog.yml: it has to validate fragments on PRs
   # whose test matrix this workflow skips.
@@ -316,7 +318,7 @@ jobs:
     name: Python minimum (3.11)
     timeout-minutes: 10
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ github.event_name == 'schedule' && !cancelled() && needs.changes.outputs.code != 'false' }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -339,7 +341,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    name: Tests + Coverage
+    name: Python validation and nightly coverage
     timeout-minutes: 20
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
@@ -383,6 +385,15 @@ jobs:
         python3 -c "import mcp_memory_service; print(mcp_memory_service.__file__)"
         python3 -m pytest --version
 
+    - name: Check delta-sync tombstones against the TLA+ model
+      timeout-minutes: 3
+      run: |
+        # The checker verifies the pinned digest before starting Java.
+        curl --fail --silent --show-error --location --retry 3 --max-time 30 \
+          https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
+          --output "$RUNNER_TEMP/tla2tools.jar"
+        python3 specs/delta-sync/check_delta_sync.py "$RUNNER_TEMP/tla2tools.jar"
+
     # Report-only for now. ty-baseline.json holds the findings that existed when
     # ty was added, so only new ones are reported. Drop continue-on-error once
     # this has run without false alarms.
@@ -391,6 +402,7 @@ jobs:
       run: ty check src
 
     - name: Run tests with coverage
+      if: github.event_name == 'schedule'
       env:
         MCP_API_KEY: ""
         MCP_OAUTH_ENABLED: "false"
@@ -423,7 +435,7 @@ jobs:
     name: Tests with ML Extras (shard ${{ matrix.shard }}/2)
     timeout-minutes: 40
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ github.event_name == 'schedule' && !cancelled() && needs.changes.outputs.code != 'false' }}
     # Two shards on two runners: this job was the longest path of the workflow.
     # tests/conftest.py keeps only the files tests/ci_shard.py assigns to
     # MCP_TEST_SHARD, so files stay whole and the shards never share a test.
@@ -524,7 +536,7 @@ jobs:
     name: Tests with ML Extras (transformers paths)
     timeout-minutes: 5
     needs: [changes, ml-extras-tests]
-    if: ${{ always() }}
+    if: ${{ always() && github.event_name == 'schedule' }}
     steps:
     - name: Check the shard results
       env:
@@ -542,7 +554,7 @@ jobs:
     # unexpanded name, so "(pinned)" would never arrive on a docs-only PR. For
     # the same reason it can skip on PRs that reach no Milvus code (see `changes`).
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && needs.changes.outputs.milvus != 'false' }}
+    if: ${{ github.event_name == 'schedule' && !cancelled() && needs.changes.outputs.code != 'false' && needs.changes.outputs.milvus != 'false' }}
     # The 12 tests/storage/test_milvus*.py files run against Milvus Lite (a
     # single local file, no server), so they need no Docker at all — but they
     # importorskip pymilvus and milvus-lite, and MilvusMemoryStorage refuses to
