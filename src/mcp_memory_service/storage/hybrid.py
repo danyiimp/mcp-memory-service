@@ -2716,15 +2716,23 @@ class HybridMemoryStorage(MemoryStorage):
         updates: Dict[str, Any],
         preserve_timestamps: bool = True,
         store: Optional[str] = None,
+        if_metadata: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str]:
         """Update memory metadata in primary storage and queue for secondary sync.
 
         ``store`` confines the update in the primary. The queued operation needs
         no store: content_hash is unique across stores, so the secondary applies
         an update that the primary has already authorized to the same row.
+
+        ``if_metadata`` is evaluated by the primary. The queued operation
+        carries no precondition: the outcome was decided here, and the
+        secondary only replays it.
         """
+        # Passed only when set, so a primary without the parameter keeps working
+        # for ordinary updates and fails loudly for conditional ones.
+        condition = {} if if_metadata is None else {"if_metadata": if_metadata}
         success, message = await self.primary.update_memory_metadata(
-            content_hash, updates, preserve_timestamps, store=store
+            content_hash, updates, preserve_timestamps, store=store, **condition
         )
 
         # Skip enqueuing if sync is paused (v8.47.1 - fix consolidation hang)
@@ -2764,6 +2772,13 @@ class HybridMemoryStorage(MemoryStorage):
         Not queued for secondary sync: Cloudflare has no supersession field.
         """
         return await self.primary.mark_superseded_batch(pairs)
+
+    async def prune_orphaned_graph_edges(self) -> int:
+        """Prune the graph in primary storage, which consolidation works on.
+
+        Without this override the base-class no-op applies and nothing is pruned.
+        """
+        return await self.primary.prune_orphaned_graph_edges()
 
     async def get_conflicts(self) -> list[dict[str, Any]]:
         """Return unresolved conflict pairs from primary storage.
@@ -2919,6 +2934,17 @@ class HybridMemoryStorage(MemoryStorage):
     async def list_content_hashes_page(self, after_id: int = 0, limit: int = 1000, include_deleted: bool = False) -> "List[Tuple[int, str]]":
         """Get paginated content hashes from primary storage."""
         return await self.primary.list_content_hashes_page(after_id=after_id, limit=limit, include_deleted=include_deleted)
+
+    async def get_type_counts(self, store: Optional[str] = None) -> Dict[str, int]:
+        """Count live memories per memory type in primary storage.
+
+        Args:
+            store: Store to count in, or None for all stores.
+
+        Returns:
+            Dictionary mapping memory type names to counts.
+        """
+        return await self.primary.get_type_counts(store=store)
 
     async def get_relationship_type_distribution(self) -> Dict[str, int]:
         """

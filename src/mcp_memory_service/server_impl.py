@@ -27,7 +27,7 @@ import traceback
 import json
 import platform
 import logging
-from collections import deque
+from collections import Counter, deque
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone
 
@@ -802,33 +802,6 @@ class MemoryServer:
             # Add explicit console error output for Smithery to see
             print(f"Initialization error: {str(e)}", file=sys.stderr, flush=True)  # debug: intentional startup diagnostic on stderr
             # Don't raise the exception, just return False
-            return False
-
-    async def validate_database_health(self):
-        """Validate database health during initialization."""
-        from .utils.db_utils import validate_database, repair_database
-        
-        try:
-            # Check database health
-            is_valid, message = await validate_database(self.storage)
-            if not is_valid:
-                logger.warning("Database validation failed: %s", _sanitize_log_value(message))
-                
-                # Attempt repair
-                logger.info("Attempting database repair...")
-                repair_success, repair_message = await repair_database(self.storage)
-                
-                if not repair_success:
-                    logger.error("Database repair failed: %s", _sanitize_log_value(repair_message))
-                    return False
-                else:
-                    logger.info("Database repair successful: %s", _sanitize_log_value(repair_message))
-                    return True
-            else:
-                logger.info("Database validation successful: %s", _sanitize_log_value(message))
-                return True
-        except Exception as e:
-            logger.error("Database validation error: %s", _sanitize_log_value(e))
             return False
 
     async def _initialize_consolidation(self):
@@ -2373,55 +2346,77 @@ class MemoryServer:
 
         # Batch rewrite via LLM
         from .harvest.rewriter import HarvestRewriter
-        from pathlib import Path as _Path
         rewriter = HarvestRewriter()
 
         items = [{"content": m["content"][:800], "memory_type": m["memory_type"]} for m in candidates]
         batch_results = await rewriter.rewrite_batch(items)
 
-        stored = []
-        skipped = 0
+        counts = Counter()
+        insights = []
+        errors = []
         distilled_at = datetime.now(timezone.utc).isoformat()
         for mem, result in zip(candidates, batch_results):
             if not result:
-                skipped += 1
+                counts["skipped"] += 1
                 continue
             # Note: no meta-filter here — LLM already decides what's actionable.
             # Meta-filter is for harvest (raw conversations), not distill (curated memories).
-            # Store insight
-            original_tags = mem.get("tags", "")
-            if isinstance(original_tags, list):
-                original_tags = ",".join(original_tags)
-            new_tags = f"memory-distill,consolidado,{original_tags}".rstrip(",")
-            # #2312: the rewrite says what the source said, so it keeps the source's
-            # date; the time of this run goes into the metadata.
-            await self.memory_service.store_memory(
-                content=result.content,
-                tags=new_tags,
-                memory_type=result.memory_type,
-                metadata={"source_hash": mem["content_hash"], "distilled_at": distilled_at},
-                created_at=mem.get("created_at"),
-                origin=CONSOLIDATION,
+            status, error = await self._store_distilled_insight(
+                mem, result.content, result.memory_type, distilled_at
             )
-            # Mark original as processed
-            if isinstance(original_tags, list):
-                tag_list = [t.strip() for t in original_tags if t.strip()]
-            else:
-                tag_list = [t.strip() for t in original_tags.split(",") if t.strip()]
-            tag_list.append("memory-distilled")
-            await self.memory_service.storage.update_memory_metadata(
-                mem["content_hash"], {"tags": tag_list}
-            )
-            stored.append({"hash": mem["content_hash"], "insight": result.content[:100], "type": result.memory_type})
+            counts[status] += 1
+            if status == "stored":
+                insights.append({
+                    "hash": mem["content_hash"],
+                    "insight": result.content[:100],
+                    "type": result.memory_type,
+                })
+            if error is not None:
+                errors.append({
+                    "hash": mem["content_hash"],
+                    "stage": "store" if status == "rejected" else "mark",
+                    "error": error,
+                })
 
         output = {
             "dry_run": False,
             "processed": len(candidates),
-            "stored": len(stored),
-            "skipped": skipped,
-            "insights": stored,
+            "stored": counts["stored"],
+            "existing": counts["existing"],
+            "rejected": counts["rejected"],
+            "skipped": counts["skipped"],
+            "mark_failed": sum(error["stage"] == "mark" for error in errors),
+            "insights": insights,
+            "errors": errors,
         }
         return [types.TextContent(type="text", text=_json.dumps(output, indent=2))]
+
+    async def _store_distilled_insight(
+        self, mem: dict, content: str, memory_type: str, distilled_at: str
+    ) -> tuple[str, str | None]:
+        """Return the write status and any storage or source-marking error."""
+        source_hash = mem["content_hash"]
+        tag_list = [tag.strip() for tag in mem["tags"] if tag.strip()]
+        # #2312: keep the source's date; record the run time in metadata.
+        write = await self.memory_service.store_memory(
+            content=content,
+            tags=["memory-distill", "consolidado", *tag_list],
+            memory_type=memory_type,
+            metadata={"source_hash": source_hash, "distilled_at": distilled_at},
+            created_at=mem.get("created_at"),
+            origin=CONSOLIDATION,
+        )
+        complete = write["success"] and not write.get("failed_chunks")
+        # An exact match (including every chunk) also permits retrying a
+        # failed source mark or completing an earlier partial write.
+        if not complete and not await self.memory_service.has_stored_content(content):
+            return "rejected", write.get("error", "Incomplete insight write")
+        status = "stored" if write["success"] else "existing"
+
+        marked, message = await self.memory_service.storage.update_memory_metadata(
+            source_hash, {"tags": [*tag_list, "memory-distilled"]}, store="default"
+        )
+        return status, None if marked else message
 
     async def handle_get_quarantined_memories(self, arguments: dict) -> List[types.TextContent]:
         """List quarantined memories."""
@@ -2682,16 +2677,11 @@ class MemoryServer:
         """Periodic: check for unresolved memory conflicts and log warnings."""
         try:
             await self._ensure_storage_initialized()
-            result = await self.handle_memory_conflicts({})
-            if result and hasattr(result[0], 'text'):
-                import json as _json
-                data = _json.loads(result[0].text)
-                conflicts = data.get("conflicts", [])
-                unresolved = [c for c in conflicts if c.get("status") != "resolved"]
-                if unresolved:
-                    logger.warning(
-                        "Contradiction check: %s unresolved conflict(s)", len(unresolved)
-                    )
+            conflicts = await self.storage.get_conflicts()
+            if conflicts:
+                logger.warning(
+                    "Contradiction check: %s unresolved conflict(s)", len(conflicts)
+                )
         except Exception as e:
             logger.warning("Scheduled contradiction_check failed (non-fatal): %s", _sanitize_log_value(e))
 
@@ -3097,191 +3087,6 @@ class MemoryServer:
             "storage_type": stats.get("storage_backend", "unknown"),
             **stats  # Include all other stats
         }
-
-    def _resolve_local_db_path(self) -> Optional[str]:
-        """Resolve the local database file backing the current storage.
-
-        Returns the file path, ``':memory:'`` for a SQLite store with no file,
-        or None when the backend has no local file at all (Milvus server,
-        Zilliz Cloud, Cloudflare). Callers must treat None as "unsupported"
-        rather than as an in-memory database — conflating the two is what made
-        these operations report success without writing anything.
-        """
-        for owner in (self.storage, getattr(self.storage, 'sqlite_storage', None)):
-            if owner is not None and hasattr(owner, 'db_path'):
-                return owner.db_path or ':memory:'
-
-        # Milvus Lite keeps everything in one local SQLite file.
-        lite_path = getattr(self.storage, 'lite_db_path', None)
-        return lite_path or None
-
-    async def create_backup(self, description: str = None) -> Dict[str, Any]:
-        """
-        Create a database backup (test-compatible wrapper).
-
-        Args:
-            description: Optional description for the backup
-
-        Returns:
-            Dictionary with success status and backup path
-        """
-        await self._ensure_storage_initialized()
-
-        # Use backup scheduler if available
-        if hasattr(self, 'backup_scheduler') and self.backup_scheduler:
-            result = await self.backup_scheduler.create_backup(description)
-            # Normalize response for test compatibility
-            if result.get('success'):
-                return {
-                    "success": True,
-                    "backup_path": result.get('path')
-                }
-            return result
-
-        # Fallback: Create backup directly if no scheduler
-        from pathlib import Path
-        import sqlite3  # inline import: diagnostics path only
-        from datetime import datetime, timezone
-        import tempfile  # inline import: diagnostics path only
-
-        try:
-            # Get database path from storage
-            db_path = self._resolve_local_db_path()
-
-            if db_path is None:
-                return {
-                    "success": False,
-                    "error": (
-                        "Backup is not available for this storage backend "
-                        "(no local database file)."
-                    ),
-                }
-
-            # Handle in-memory databases (for tests)
-            if not db_path or db_path == ':memory:':
-                # Create temp backup for in-memory databases
-                timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
-                backup_filename = f"memory_backup_{timestamp}.db"
-                temp_dir = Path(tempfile.gettempdir()) / "mcp_test_backups"
-                temp_dir.mkdir(exist_ok=True)
-                backup_path = temp_dir / backup_filename
-
-                # For in-memory, we can't really backup, so just create empty file
-                backup_path.touch()
-
-                return {
-                    "success": True,
-                    "backup_path": str(backup_path)
-                }
-
-            if not Path(db_path).exists():
-                return {
-                    "success": False,
-                    "error": f"Database file not found: {db_path}"
-                }
-
-            # Create backups directory
-            backups_dir = Path(db_path).parent / "backups"
-            backups_dir.mkdir(exist_ok=True)
-
-            # Generate backup filename
-            timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
-            backup_filename = f"memory_backup_{timestamp}.db"
-            backup_path = backups_dir / backup_filename
-
-            # Create backup using SQLite's native backup API
-            def _do_backup():
-                source = sqlite3.connect(str(db_path))
-                dest = sqlite3.connect(str(backup_path))
-                try:
-                    source.backup(dest)
-                finally:
-                    source.close()
-                    dest.close()
-
-            await asyncio.to_thread(_do_backup)
-
-            return {
-                "success": True,
-                "backup_path": str(backup_path)
-            }
-
-        except Exception as e:
-            return {
-                "success": False,
-                "error": str(e)
-            }
-
-    async def optimize_db(self) -> Dict[str, Any]:
-        """
-        Optimize database by running VACUUM and rebuilding indexes (test-compatible wrapper).
-
-        Returns:
-            Dictionary with success status and optimized size
-        """
-        await self._ensure_storage_initialized()
-
-        try:
-            # Get database path
-            db_path = self._resolve_local_db_path()
-
-            if db_path is None:
-                return {
-                    "success": False,
-                    "error": (
-                        "Database optimization is not available for this storage "
-                        "backend (no local database file)."
-                    ),
-                }
-
-            # Handle in-memory databases (for tests)
-            if not db_path or db_path == ':memory:':
-                return {
-                    "success": True,
-                    "optimized_size": 0,
-                    "size_before": 0,
-                    "size_saved": 0
-                }
-
-            from pathlib import Path
-            import sqlite3
-
-            if not Path(db_path).exists():
-                return {
-                    "success": False,
-                    "error": f"Database file not found: {db_path}"
-                }
-
-            # Get size before optimization
-            size_before = Path(db_path).stat().st_size
-
-            # Run VACUUM to optimize database
-            def _do_optimize():
-                conn = sqlite3.connect(str(db_path))
-                try:
-                    conn.execute("VACUUM")
-                    conn.execute("ANALYZE")
-                    conn.commit()
-                finally:
-                    conn.close()
-
-            await asyncio.to_thread(_do_optimize)
-
-            # Get size after optimization
-            size_after = Path(db_path).stat().st_size
-
-            return {
-                "success": True,
-                "optimized_size": size_after,
-                "size_before": size_before,
-                "size_saved": size_before - size_after
-            }
-
-        except Exception as e:
-            return {
-                "success": False,
-                "error": str(e)
-            }
 
     async def cleanup_duplicates(self) -> Dict[str, Any]:
         """
