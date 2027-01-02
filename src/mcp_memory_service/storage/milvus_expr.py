@@ -20,10 +20,15 @@ Milvus takes filters as expression strings, so every caller-supplied value ends
 up interpolated into a double-quoted literal. Both Milvus modules build those
 strings, hence the shared helper rather than a copy in each (issue #244). Both
 modules also drain ``QueryIterator``s, so the drain loop lives here once as
-well (#2548).
+well (#2548), and both load collections that already exist (#2598).
 """
 
+import logging
 from typing import Any, Protocol
+
+from ..compat import _sanitize_log_value
+
+logger = logging.getLogger(__name__)
 
 
 class QueryIteratorLike(Protocol):
@@ -102,3 +107,40 @@ def escape_expr_value(value: str) -> str:
         The value with backslashes and double quotes escaped.
     """
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def ids_as_filter(
+    method_name: str, kwargs: dict[str, Any]
+) -> tuple[str, dict[str, Any]]:
+    """Turn the ``ids`` of a client call into a filter with escaped values.
+
+    pymilvus builds ``id in ['...']`` from ``ids`` without escaping them, so a
+    quote in an id ends the list and the rest is read as further conditions.
+    ``get`` takes no filter and becomes the ``query`` it is built on. An empty
+    list stays as it is: pymilvus answers it without asking the server.
+    """
+    ids = kwargs.get("ids")
+    if not ids:
+        return method_name, kwargs
+    if kwargs.get("filter"):
+        raise ValueError("Pass ids or a filter, not both: one would be dropped")
+    call = {key: value for key, value in kwargs.items() if key != "ids"}
+    literals = ", ".join(f'"{escape_expr_value(value)}"' for value in ids)
+    call["filter"] = f"id in [{literals}]"
+    return ("query" if method_name == "get" else method_name), call
+
+
+def load_existing_collection(client: Any, collection_name: str) -> None:
+    """Load a collection that was already there, so that it can be read.
+
+    ``create_collection`` loads a new one. After a reopen Milvus Lite refuses
+    every read until this is called; on a server that has it loaded it changes
+    nothing. A failure is logged and not raised: writes still work without it.
+    """
+    try:
+        client.load_collection(collection_name=collection_name)
+    except Exception as exc:  # noqa: BLE001 - reads report the same problem
+        logger.warning(
+            "Could not load Milvus collection '%s': %s",
+            collection_name, _sanitize_log_value(exc),
+        )

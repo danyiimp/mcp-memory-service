@@ -105,7 +105,12 @@ from .semantic_dedup import (
     supersede_rollback_result,
     verdict_for_match,
 )
-from .milvus_expr import drain_query_iterator, escape_expr_value
+from .milvus_expr import (
+    drain_query_iterator,
+    escape_expr_value,
+    ids_as_filter,
+    load_existing_collection,
+)
 from .read_policy import should_raise_read_error
 from .shared import (
     _embedding_cache_get, _embedding_cache_put,
@@ -115,7 +120,7 @@ from .shared import (
     _precomputed_store_vector, _store_with_vector,
 )
 from ..compat import _sanitize_log_value
-from ..models.memory import Memory, MemoryQueryResult
+from ..models.memory import Memory, MemoryQueryResult, get_recency_reference_at
 from ..models.ontology import SEARCH_HIDDEN_TYPES, coerce_memory_type
 from ..utils.hashing import generate_content_hash
 from .preconditions import UNSUPPORTED_MESSAGE
@@ -370,6 +375,7 @@ class MilvusMemoryStorage(MemoryStorage):
 
         if self.client.has_collection(collection_name=self.collection_name):
             self._validate_existing_collection()
+            load_existing_collection(self.client, self.collection_name)
             return
 
         schema = self.client.create_schema(
@@ -603,6 +609,7 @@ class MilvusMemoryStorage(MemoryStorage):
 
         if self.client.has_collection(collection_name=self._access_collection):
             self._has_access_collection = True
+            load_existing_collection(self.client, self._access_collection)
             logger.info(
                 "Reusing existing access collection '%s'",
                 self._access_collection,
@@ -816,6 +823,7 @@ class MilvusMemoryStorage(MemoryStorage):
         async with self._write_lock:
             if self.client is None:
                 raise RuntimeError("MilvusMemoryStorage was not initialized")
+            method_name, kwargs = ids_as_filter(method_name, kwargs)
             return await self._invoke_locked(method_name, args, kwargs)
 
     async def _invoke_locked(
@@ -1372,9 +1380,9 @@ class MilvusMemoryStorage(MemoryStorage):
             refused, confine = self._store_scope(store)
             if refused:
                 return []
-            filters = [f'id != "{new_hash}"']
+            filters = [f'id != "{escape_expr_value(new_hash)}"']
             if exclude_hash is not None:
-                filters.append(f'id != "{exclude_hash}"')
+                filters.append(f'id != "{escape_expr_value(exclude_hash)}"')
             store_clause = self._store_filter(confine)
             if store_clause is not None:
                 filters.append(store_clause)
@@ -2686,11 +2694,13 @@ class MilvusMemoryStorage(MemoryStorage):
             return None
         similarity = float(hit.get("distance", 0.0))
         relevance = max(0.0, min(1.0, similarity))
+        recency_reference_at = get_recency_reference_at(memory)
         memory.record_access(query)
         return MemoryQueryResult(
             memory=memory,
             relevance_score=relevance,
             debug_info={"distance": similarity, "backend": "milvus"},
+            recency_reference_at=recency_reference_at,
         )
 
     async def _run_search(
@@ -4347,10 +4357,36 @@ class MilvusMemoryStorage(MemoryStorage):
 
         if mode == "ranked" and results:
             from ..reasoning.ranked_search import apply_ranked_rerank, RankedSearchWeights
+            await self._restore_ranked_recency(results)
             weights = RankedSearchWeights.from_dict(ranking_weights)
             results = apply_ranked_rerank(results, weights=weights)
 
         return results, pre_filter_count, None
+
+    async def _restore_ranked_recency(
+        self, results: List[MemoryQueryResult]
+    ) -> None:
+        """Use persisted access timestamps without changing the response metadata."""
+        from ..reasoning.ranked_search import get_decay_window_days
+
+        if get_decay_window_days() <= 0:
+            return
+        try:
+            patterns = await self.get_access_patterns(
+                [result.memory.content_hash for result in results]
+            )
+        except (ValueError, OverflowError, OSError) as exc:
+            logger.warning("Ranked access lookup failed: %s", _sanitize_log_value(exc))
+            return
+
+        for result in results:
+            previous = patterns.get(result.memory.content_hash)
+            if previous is None:
+                continue
+            timestamp = previous.timestamp()
+            reference = result.recency_reference_at
+            if not isinstance(reference, (int, float)) or timestamp > reference:
+                result.recency_reference_at = timestamp
 
     async def _search_scan(
         self, combined_filter: str, as_of_ts: Optional[float]
@@ -4498,7 +4534,7 @@ class MilvusMemoryStorage(MemoryStorage):
         if error:
             return _error(error)
 
-        return self._search_response(
+        response = self._search_response(
             results, pre_filter_count, request["query"], request["mode"], as_of_ts,
             request["include_superseded"], request["limit"], request["include_debug"],
             debug_context={
@@ -4512,6 +4548,15 @@ class MilvusMemoryStorage(MemoryStorage):
                 "milvus_filter": self._combine_filter(combined_filter, visible_filter),
             },
         )
+        await self._track_ranked_access(response)
+        return response
+
+    async def _track_ranked_access(self, response: Dict[str, Any]) -> None:
+        """Persist accesses after ranked filtering and trimming, before returning."""
+        if response["mode"] == "ranked" and response["memories"]:
+            await self._touch_access(
+                [memory["content_hash"] for memory in response["memories"]]
+            )
 
     async def _dispatch_search(
         self,
@@ -5645,7 +5690,7 @@ class MilvusMemoryStorage(MemoryStorage):
 
         # Fetch full Memory objects for the paginated stale hashes
         hash_filter_parts = [
-            f'id == "{h.replace(chr(34), "")}"' for h in paginated
+            f'id == "{escape_expr_value(h)}"' for h in paginated
         ]
         hash_filter = " or ".join(hash_filter_parts)
 
@@ -5719,8 +5764,8 @@ class MilvusMemoryStorage(MemoryStorage):
     async def _touch_access(self, hashes: List[str]) -> None:
         """Batch-upsert last_accessed timestamps for retrieved memories.
 
-        Called asynchronously after retrieve() returns results. Failures are
-        logged but never propagate — access tracking is best-effort.
+        Scheduled by retrieve(), and awaited after ranked search selects its
+        returned hits. Failures are logged without propagating.
         """
         if not self._has_access_collection or not hashes:
             return
