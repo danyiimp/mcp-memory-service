@@ -46,7 +46,12 @@ except ImportError:
     MilvusClient = None  # type: ignore
     DataType = None  # type: ignore
 
-from .milvus_expr import drain_query_iterator, escape_expr_value
+from .milvus_expr import (
+    drain_query_iterator,
+    escape_expr_value,
+    ids_as_filter,
+    load_existing_collection,
+)
 from .shared import _safe_json_loads
 from ..compat import _sanitize_log_value
 from ..models.ontology import is_symmetric_relationship, validate_relationship
@@ -216,6 +221,7 @@ class MilvusGraphStorage:
         assert self.client is not None
         if self.client.has_collection(collection_name=self.collection_name):
             self._detect_store_field()
+            load_existing_collection(self.client, self.collection_name)
 
     def _connect_client(self) -> None:
         kwargs: Dict[str, Any] = {"uri": self.uri}
@@ -229,6 +235,7 @@ class MilvusGraphStorage:
 
         if self.client.has_collection(collection_name=self.collection_name):
             self._detect_store_field()
+            load_existing_collection(self.client, self.collection_name)
             logger.info(
                 "Reusing existing association collection '%s'",
                 self.collection_name,
@@ -478,6 +485,7 @@ class MilvusGraphStorage:
 
     async def _call_client(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         """Thread-safe Milvus client call."""
+        method_name, kwargs = ids_as_filter(method_name, kwargs)
         async with self._lock:
             fn = getattr(self.client, method_name)
             return await asyncio.to_thread(fn, *args, **kwargs)

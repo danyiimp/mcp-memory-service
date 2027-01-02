@@ -17,6 +17,287 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [15.0.1] - 2027-01-01
+
+### Fixed
+
+- **Milvus Lite found no memories after a restart (#2598, prygw).** Opening an existing database file did not load its collections, so search, listing and tag lookups came back empty. The memory, access and association collections are now loaded when they already exist.
+- **On Milvus, deleting one memory could delete others (mbreitkreuz).** A memory hash was
+  handed to pymilvus as an id, which puts it into the filter without escaping it. A hash
+  with a crafted quote could add conditions of its own: a delete without a store could
+  remove every memory, and a caller limited to one store could learn whether another store
+  held a matching memory. Hashes are now escaped in every read and delete. Other storage
+  backends are not affected.
+
+### Internal
+
+- **`glob` in the bridge test dependencies is past four advisories (#2609).** Both JavaScript test projects held it below 15 through an override, so Dependabot could not update it. Only `mocha` uses it; nothing ships in the package.
+
+## [15.0.0] - 2027-01-01
+
+### Fixed
+
+- **The server no longer reads a `.env` from the working directory.** MCP clients start
+  the server in the project you have open, so a `.env` in that project could change
+  this service's settings. It now reads only the `.env` of its own source checkout, the
+  directory above it, or `~/.mcp-memory/.env`. The two fixed `C:/REPOSITORIES/...`
+  locations are gone as well. **Upgrading:** if your settings are in a `.env` in the
+  directory you start the server from, move them to `~/.mcp-memory/.env` or set them in
+  the environment before you update. Otherwise the server starts with default settings:
+  without your API key, and with a new, empty database in the default location. Your
+  existing database is not touched. The server logs a warning when it ignores such a
+  file. The dashboard now saves settings to the file the server reads.
+- **Session harvest over HTTP now requires the `admin` scope.** It reads the Claude Code
+  transcripts of the user running the server, and any client with `write` could request
+  them. **Upgrading:** the `MCP_API_KEY` keeps working. Harvest hooks that use a key or
+  token limited to `write`, or no key at all, get HTTP 403 and need the `MCP_API_KEY`. The
+  `memory_harvest` MCP tool is unchanged.
+- **`POST /api/harvest` no longer returns the server's directory path.** A request for a
+  project that does not exist answered with the absolute path, which includes the home
+  directory of the user running the server.
+- **A delete in one store no longer blocks the same content in another store.** With the
+  sync event log on, storing content that another store had deleted was refused, and the
+  refusal named that delete. Only a delete made in the store you write to is refused now.
+  Sync still marks the new memory as replacing the earlier delete, so all peers agree. A
+  delete that arrived through the initial sync from another peer does not name its store,
+  so it refuses nobody.
+- **Ranked search ignored memory recency (#2588, ReyanshDixit).** With a
+  configured decay window, retrieval updated the last-access timestamp before
+  ranking, giving old and new memories effectively the same decay score. Ranking
+  now uses the pre-access timestamp; existing access tracking and the default
+  disabled decay window are unchanged.
+- **DirectML was never used for ONNX embeddings or quality scoring (#2589, pranavamittaldev).**
+  Both looked for a provider called `DirectMLExecutionProvider`, but ONNX Runtime registers it
+  as `DmlExecutionProvider`. With `onnxruntime-directml` installed, everything still ran on the
+  CPU without a warning, even with `MCP_QUALITY_LOCAL_DEVICE=directml`. Both now use the
+  registered name.
+  ONNX Runtime allows only one thread at a time to run a DirectML session, so those runs now
+  take turns. Other providers still run in parallel.
+- **CLI commands ignored the configured storage backend (#2590, prygw).** `memory status`, `ingest-document` and `ingest-directory` always asked for sqlite-vec. With Milvus or Cloudflare configured they failed, and with hybrid they wrote to the local database without its sync. They now follow `MCP_MEMORY_STORAGE_BACKEND`. `--storage-backend` also accepts `milvus` in every command, and works when another backend is configured. With hybrid, both ingestion commands wait for the uploads and fail if some didn't arrive.
+- **The default tool list left parts of the grouped tools unexplained.** `memory_graph`, `memory_quality` and `memory_maintain` now say what each action does, which ones write, and where a neighbouring tool fits better. For `memory_maintain`, `dry_run` was advertised with the default of `run` (`false`), although `distill` previews by default, so a client that fills in defaults could have stored insights without a preview. Input descriptions no longer name tools that the default list hides, and `radius` is described as hops, which it always was.
+- **The actions of `memory_maintain` no longer look like separate tools.** Its description listed them as `- run: ...`, the same form in which many clients list the tools themselves.
+- **Python API `delete_by_tag()` now uses resolved path containment when checking the temp directory (starfallhour).**
+  Previously, the production guard checked `db_path.startswith(tempfile.gettempdir())`, which could be
+  bypassed by sibling paths sharing the temp prefix or `..` traversals. It now resolves both paths and
+  checks `is_relative_to()`.
+
+## [14.3.0] - 2027-01-01
+
+### Upgrade note
+
+- **Check for a literal `~` directory before restarting (#2572).** A leading `~` in
+  `MCP_MEMORY_SQLITE_PATH`, `MCP_MEMORY_SQLITEVEC_PATH`, `MCP_OAUTH_SQLITE_PATH` or a
+  Milvus Lite `MCP_MILVUS_URI` now means your home directory. Before, a value that
+  reached the service unexpanded, for example from `.env` or a JSON client
+  configuration, created a directory named `~` under the working directory of the
+  process. If your database is in such a directory, stop every process that uses it and
+  move it to the path you meant, together with its `-wal` and `-shm` files, before you
+  start 14.3.0. Otherwise the service opens the home path, where it finds no data.
+
+
+### Added
+
+- **`memory_update` can apply a change only if the memory still looks the way the caller last saw it (#2269, #2535, baophamtd).**
+  Two agents that read the same memory and both write it back could not tell that the
+  other had got there first, so a note used as a job ("pending" to "running") could be
+  claimed twice. The new `if_metadata` argument is a set of metadata values that must
+  still match; the check and the write happen under one write lock, so of several
+  concurrent callers that expect the same state and change it, exactly one is applied. A
+  value of `null` means the key is absent or null, and types are compared strictly (`1`
+  does not match `"1"` or `true`). The tool result ends with `{"applied": true}` or
+  `{"applied": false, "reason": "precondition_failed", "current": {...}}`;
+  `PUT /api/memories/{hash}` answers 409 with the same fields in `detail`. A failed check
+  writes nothing and logs no sync event. Supported on sqlite-vec and hybrid; cloudflare,
+  milvus and remote-http refuse the argument rather than ignore it (501 over REST). It
+  cannot be combined with `versioned=true` or a content change.
+- Session harvest can save and update memories in a named store through `POST /api/harvest` or `memory_harvest`. The Claude Code and OpenCode hooks honor `writeStore` and skip private harvests on older servers. HTTP harvest still requires global `write` (#2511, #2519).
+- **Dismiss a conflict that is not a contradiction (#2516, mbreitkreuz).**
+  Entries that share a template, such as two upgrade logs, are flagged as a
+  contradiction, and resolving could only close the pair by hiding one of them.
+  `memory_quality` with `action="dismiss"` and `POST /api/conflicts/dismiss` close it
+  and keep both memories current, on SQLite-vec, hybrid and Milvus. A `maintain` run
+  with automatic resolution checks each pair again before it hides a memory, so a
+  dismissal made during the run holds; on Milvus only within one server process.
+  A new version of either memory can be flagged again. `memory_conflicts` and the
+  conflict details in the `maintain` report print full hashes now, because resolving
+  did not accept the 12 characters they printed.
+- **A reference job watcher under `examples/job-watcher` (#2269, #2574, baophamtd).**
+  It watches one store for memories tagged `job`, claims a pending one with a
+  conditional `memory_update`, runs a local command and writes the outcome back. A job
+  can only name an action from a file on the worker's machine; it never supplies a
+  command or arguments. The watcher refuses to start unless its token's scope is exactly
+  `read:<store> write:<store>`, the hub rejects cross-store reads and anonymous writes,
+  the store is not a shared one and the actions file is not writable by others. Before
+  its first claim it checks that the hub does not ignore `if_metadata`. If the hub is
+  briefly unreachable when a command ends, it keeps trying to record the result for about
+  10 minutes, and it reads the job when it cannot tell whether an update was applied. An
+  optional heartbeat stamps `job_last_seen` while a command runs. Standard library only.
+
+### Fixed
+
+- **Ingesting a file with similar lines no longer drops most of its chunks (#2577, #2592, prygw).**
+  In a CSV, a log or another such file, chunks were refused as semantic duplicates of each
+  other. This affected uploads, `memory_ingest` and the `ingest-document` and
+  `ingest-directory` commands. Ingestion no longer runs semantic dedup, so ingesting a file
+  again after a small edit now adds the changed chunks next to the old ones. An unchanged
+  file still adds nothing.
+- **A metadata update could undo a change made while it was running (#2269).**
+  On sqlite-vec, `update_memory_metadata` read the row in one database step and wrote the
+  whole metadata JSON back in a second one. A writer that read before another one
+  committed and wrote after it, such as the background quality scorer, put the old values
+  back: a job already claimed went from "running" to "pending" and could be claimed again.
+  The method now takes the write lock first, then reads, merges and writes, for every
+  caller and against other processes too. Code that writes back a whole metadata snapshot
+  it read earlier, such as consolidation, is not changed by this.
+- Hybrid startup now names missing Cloudflare settings and suggests `MCP_MEMORY_STORAGE_BACKEND=sqlite_vec` for local-only storage. Selecting hybrid through the CLI uses the same checks. HTTP secondaries still need no Cloudflare credentials (#2474).
+- Automatic hook HTTP writers (`claude-hooks`, `codex`, `dsh`, and `opencode`) now stamp `metadata.write_origin = "harvest"`, and `PUT /api/memories/{hash}` re-labels a `direct` memory to `harvest` only during a content replacement that explicitly sends `write_origin: "harvest"` (metadata-only edits and non-direct origins remain unchanged) (#2483, #2490, zok213).
+- **"last Tuesday" and "this morning" were not understood as a time (#2491, socaseinpoint).**
+  Both are documented for `/memory-recall`, but the time parser knew neither weekdays nor
+  "this" with a part of the day. `POST /api/search/by-time` answered 400, and `memory_search`
+  with a query ignored such a `time_expr` and searched all memories. "last" plus a weekday is
+  now the most recent such day before today, also with a part of the day ("last Tuesday
+  morning"). "this morning", "this afternoon" and "this evening" are that part of today.
+  Outside a range, another date or period in the same query still wins.
+- Hybrid consolidation now respects maintenance pauses and keeps pending uploads when a pause times out. Overlapping runs release only their own pauses (#2497).
+- Include `embedding_pending = 1` rows when renaming or deleting tags through `PUT/DELETE /api/manage/tags/{tag}` so `confirm_count` and tag updates stay consistent with `GET /api/manage/tags/stats` (#2509, #2523, guguguguxiang).
+- Document upload endpoints (`/api/documents/upload` and `/api/documents/batch-upload`) now validate filenames via a shared `_validate_upload_filename` helper, returning a clearer HTTP `400` message (`"Uploaded file must include a filename"`) for empty filenames and guarding direct handler calls with `filename=None` (#2512, mannansainicyber).
+- **Search fallbacks respect the requested filters (#2515, wufei-png).**
+  Exact and tag fallback searches now honor the caller's tags, author and time
+  range. Tag fallback requires a query-derived tag match in addition to the
+  caller's tag group, before results are limited.
+- **Preserve the last valid JSON export on failure (#2518, wufei-png).** A failed SQLite read or interrupted JSON write could overwrite a previous export with an empty or partial file. SQLite read errors while collecting export records now abort the export, and the finished JSON replaces the destination atomically. Existing regular-file modes and symbolic links to them are preserved, along with POSIX ownership. If ownership cannot be restored, the export fails before replacing the existing file. New exports use mode 0600 on POSIX, subject to the process umask.
+- **Distillation reports rejected writes and failed source marks.** Source memories stay eligible for retry until their insight is stored or already exists and their source tag is updated. The result counts new insights, existing content, rejected writes and failed marks separately (#2522, wufei-png).
+- **The scheduled contradiction check never reported a conflict (#2529, mbreitkreuz).**
+  With `MCP_CONSOLIDATION_ENABLED=true`, the MCP server (stdio, SSE or Streamable HTTP, not
+  `memory server --http`) runs this job every 6 hours. It parsed the plain-text answer of
+  `memory_conflicts` as JSON, so every run logged `Scheduled contradiction_check failed`,
+  with or without conflicts. It now asks the storage directly: open conflicts are logged
+  with their count, and without conflicts it logs no warning.
+- **Preserve source JSON files during CLI imports (#2537, wufei-png).** Dashboard exports are normalized in memory, keeping the original file intact during preview, cancellation and import, including read-only exports.
+- **Restore import format hints (#2539, wufei-png).** JSON exports missing required keys now report that the import CLI requires `memories` and either `export_metadata` (CLI) or `export_date` (Web Dashboard).
+- **Consolidation did not prune orphaned graph edges on the hybrid backend (#2544).**
+  The cleanup added in #632 looked for the SQLite connection under `primary_storage`,
+  but the hybrid backend calls it `primary`. It found no connection and reported 0 pruned
+  edges without a warning, so edges to deleted or missing memories stayed in the graph.
+  Pruning is now a storage method that hybrid passes to its SQLite primary. On
+  `sqlite_vec` and `hybrid` it also runs under the connection lock and rolls back if it fails.
+- **A failed batch store could still save some of its memories (#2544).**
+  When `store_batch()` failed partway on `sqlite_vec` or `hybrid`, it released the connection
+  lock before it rolled back. A write waiting for that lock could commit the items stored so
+  far, although the batch reported all of them as failed. The rollback now happens under the
+  same lock.
+- **A failed backup no longer counts as a backup (#2547, AyazAI).**
+  When a copy failed partway, for example on a full disk, the empty file stayed
+  under a normal backup name. The scheduler retries every five minutes, and the next
+  successful backup then deleted good backups to stay within
+  `MCP_BACKUP_MAX_COUNT`. A backup now gets its name only once it is complete.
+- **Milvus stale-memory counts and pages could count the last batch of a scan twice (#2548, #2555, Fourfire-lee).**
+  `storage/milvus.py` drained the `QueryIterator` with its own copy of the loop in seven helpers. Four of
+  them deduplicated rows by `id` against the Milvus Lite double-batch bug; the three behind the stale
+  count/listing (`_drain_main_ids_and_created_at`, `_drain_active_hashes`) and the `_access` side-collection
+  (`_drain_access_filter`) did not. A repeated batch made `_count_stale_memories` too high and shifted the
+  stale pages. All eight list-draining helpers in `milvus.py` and `milvus_graph.py` now go through one
+  `drain_query_iterator` helper in `milvus_expr.py` that drops repeated `id`s and always closes the iterator.
+- **Keep the year in slash dates (#2556, ksuvar).**
+  Recall now treats `2024/05/10` as May 10, 2024. It used to leave `2024/`
+  in the search text and look for the most recent May 10.
+- **Expand home directories in local database paths (#2572, ksuvar; fixes #2557).**
+  SQLite, OAuth SQLite and Milvus Lite now resolve a leading `~` in configured
+  paths. If your database was created in a literal `~` directory, move it
+  to the intended location before restarting the service.
+- **Forgetting deleted memories that share most of their words but state different facts (#2573, AyazAI).**
+  A memory older than the minimum age counted as a copy once it shared 80% of its words with
+  one that stays, so "at most 300 days" went in favour of "at most 30 days", and "must not be
+  paused" in favour of "must be paused". A memory now goes as a duplicate only when all its
+  words stand, one after the other, in the one that stays. Exact copies and a note with its
+  extended follow-up are still reduced to one; reworded copies stay.
+- **Keep partial words out of numbered time filters (#2579, JuanWithJunJie).** The time parser no longer treats “last 2 weekdays” as “last 2 weeks” or “last 3 monthly reports” as “last 3 months”.
+- **One damaged byte no longer garbles a whole UTF-8 text file (#2580, DiegoCraft26).**
+  `.txt`, `.rst` and `.text` files always went to `chardet`, which misreads a UTF-8 file
+  that has a stray byte, so "reunión" was stored as "reuniû°n" throughout the file. Such
+  files now get the same UTF-8 check as Markdown and lose only the damaged byte.
+- **Rating a memory over REST could undo a change made at the same time (#2269).**
+  `POST /api/quality/memories/{hash}/rate` read the memory and sent every metadata field
+  back, so a job claimed in between went from "running" to "pending" and could be claimed
+  again. The route now writes only the rating fields, as the `memory_quality` tool already
+  did. It also answers 500 when the rating could not be stored; before, it reported
+  success and the dashboard showed the rating as saved.
+- **Clarify which core tool to call for sessions and maintenance.**
+  The descriptions now distinguish raw turns from session summaries and
+  conflict checks from consolidation. They also show how to inspect and
+  extend the ontology and where to back up a local database before rebuilding
+  entity links. Tool names, inputs and behavior stay the same.
+- **Python API `delete_by_tag()` now protects the default database on Linux and Windows (ppcvote).**
+  Without `allow_production=True` it is meant to refuse the production database, but it only
+  knew the macOS location. On Linux (`~/.local/share/mcp-memory`) and Windows
+  (`%LOCALAPPDATA%\mcp-memory`) it deleted the memories. It now refuses there as well.
+- **Time-filtered searches in the Claude Code hooks failed or skipped recent memories.**
+  The hooks sent windows such as `last-2-weeks` and `last-month` to
+  `POST /api/search/by-time`, which answered 400, so those searches returned nothing. The
+  shipped `last week` was accepted, but the server reads it as the previous calendar
+  week, which left out the current one. The client now sends these windows as
+  `last N days`. The mid-conversation hook also passes its topic as the semantic query
+  instead of inside the time expression, and time searches over MCP call
+  `memory_search` instead of the removed `recall_memory`. On the Cloudflare backend,
+  `memory_search` with a query and a time filter now applies the window before it cuts
+  the results to `limit`; older matches could fill every slot before.
+- **"last night" was not understood as a time (otavioturatti).**
+  "yesterday night" worked, but "last night" did not: `POST /api/search/by-time` answered
+  400, and `memory_search` with a query ignored such a `time_expr` and searched all
+  memories. It is now the same window as "yesterday night", 22:00 to 04:59, also as
+  either end of a range ("from last night to this morning", "from 2026-12-20 to last
+  night"). Outside a range, another date or period in the same query still wins.
+- **Ranges that end in "last Tuesday" or "this morning" lost their end (otavioturatti).**
+  "from 2026-12-20 to last Tuesday" searched December 20 only, and "from last week to this
+  morning" searched last week only, with "this morning" left in the search text. Both are
+  now range ends, also with a daypart ("to last Tuesday morning").
+
+### Internal
+
+- **The job pattern is documented (#2269, #2559, baophamtd).**
+  `docs/agents/jobs.md` describes handing work from one agent to another with a
+  dedicated store, a sentinel tag and the conditional `memory_update`: one memory per
+  job that is updated in place, the claim, the rule that all claims for a queue go to
+  one node, what makes a job trusted (the store it is in, with five ways something
+  else can still write to that store), an optional heartbeat, resetting a job whose
+  worker died, and server-side message acknowledgement on the same update.
+  `docs/agents/README.md` gains a short section that links to it.
+- **Adaptive retrieval ten-note fixture now uses the discussion questions (#2301, kimiliu077).** The fixture paraphrased the questions from discussion #2283, so the reworded question put note 8 in the top five and the published miss could not be reproduced. The questions are verbatim now and the constructed replay rankings are replaced with the full handler rankings, reproduced in the maintainer's environment; the replay test's RRF and reserve-first positions are unchanged.
+- **Removed storage helpers that nothing called, and moved the memory type counts into the storage layer (#2545).**
+  `utils/db_utils.py` was reached only through `MemoryServer.validate_database_health()`,
+  which had no caller, and it did not know the hybrid backend. `MemoryServer.create_backup()`
+  and `optimize_db()` were called only by tests and looked for a `sqlite_storage` attribute
+  that hybrid does not have. All of them are gone; dashboard and scheduled backups use
+  `BackupService` and are unchanged. `GET /api/analytics/memory-types` no longer runs its own
+  SQL on the SQLite connection. It calls `get_type_counts()`, which SQLite and hybrid now
+  implement and which runs under the connection lock. Cloudflare still counts a sample of up
+  to 1000 memories.
+- **Moved `GET /api/analytics/relationship-types` onto `storage.get_relationship_type_distribution()` (#2549, #2566, guguguguxiang).**
+  The endpoint no longer inspects `storage.conn` / `storage.primary` or runs raw SQL on the event loop.
+  `get_relationship_type_distribution()` now accepts an optional `store` filter across `MemoryStorage`,
+  SQLite (`RetrieveMixin`), `HybridMemoryStorage`, and `MilvusStorage`, excludes edges whose source or
+  target memory is deleted or missing, runs under the SQLite connection lock via `_execute_with_retry`,
+  and lets database errors propagate so failures surface as HTTP 500 rather than an empty distribution.
+- **CI failed on every pull request because a pinned download had changed.**
+  The delta-sync model check loads `tla2tools.jar` from the TLA+ release v1.8.0 and
+  verifies its SHA-256. Upstream rebuilt that JAR on 2026-12-31, so `Tests + Coverage`
+  stopped before pytest. The check now uses v1.7.4, whose JAR dates from August 2024.
+- **Benchmark scoring credits each retrieved evidence label only once (#2576, linhongyu510).**
+  The same change keeps Mem0 session IDs when scoring LongMemEval.
+- **`test_middleware` patches the auth settings instead of reloading modules (#2563, fredtedt).**
+  The reloads created new function objects, so later tests could get 401.
+- **`test_cli_interfaces` no longer runs `uv sync` (#2565, guguguguxiang),** so a test run
+  leaves a shared virtual environment intact.
+- **A manual check for agents acting on bad text stored in memory (#2543, sambstudio).**
+
+### Security
+
+- **The lockfile moves pyarrow to 27.0.0 for the Brotli decoder fix (#2532).** pyarrow
+  before 26.0.1 bundles a decoder with an out-of-bounds write (CVE-2026-111497,
+  GHSA-9v8h-qqgm-4m35). It reaches the lock only through `milvus-lite`, in the optional
+  `milvus` extra. Only `uv.lock` changes, so this release does not upgrade pyarrow in an
+  environment installed from PyPI.
+
 ## [14.2.0] - 2026-12-29
 
 ### Added

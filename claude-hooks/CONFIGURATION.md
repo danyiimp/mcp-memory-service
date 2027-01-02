@@ -68,8 +68,9 @@ falling back to `"default"`, so a typo cannot write private captures into
 the shared store.
 
 Optional session harvest uses `writeStore` too. It reads transcripts on the
-server, so even a dry run requires global `write`. A key with only
-`write:<store>` cannot run a harvest. For a non-default store the hook
+server, so even a dry run requires the `admin` scope. The `MCP_API_KEY` has it.
+Keys and tokens limited to `write`, and anonymous access with its default scope,
+get HTTP 403. For a non-default store the hook
 checks `GET /api/harvest/capabilities` first. If the server does not confirm
 support, the hook warns and skips the harvest. It never retries in `default`.
 
@@ -295,6 +296,8 @@ Time window for Phase 1 recent memory queries.
 - `"last-2-weeks"`: Last 14 days
 - `"last-month"`: Last 30 days ✅ **Recommended**
 - `"last-3-months"`: Last 90 days
+
+Spaces work in place of the hyphens (`"last week"`). A window runs from midnight N days ago until now, so it can reach back up to a day further than listed. It is not the previous calendar week or month.
 
 **Impact:**
 - **Narrow window** (`last-week`): Only very recent memories, may miss context during development gaps
